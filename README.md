@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/AppIcon.png" alt="Pawse logo" width="110">
+</p>
+
 # Pawse
 
 **Gentle breaks for tired eyes and a busy head.**
@@ -43,12 +47,12 @@ predictable pause and gives you permission to stop.
 <p align="center">
   <img src="assets/screenshots/break-overlay.jpg" alt="Pawse break screen" width="760">
 </p>
-<p align="center"><em>The break screen — a calm, muted slideshow with a countdown.</em></p>
+<p align="center"><em>The break screen: a calm, muted slideshow with a countdown.</em></p>
 
 <p align="center">
   <img src="assets/screenshots/settings.png" alt="Pawse settings window" width="520">
 </p>
-<p align="center"><em>Settings — schedule, call detection, snooze, background, and emergency skip.</em></p>
+<p align="center"><em>Settings: schedule, call detection, snooze, background, and emergency skip.</em></p>
 
 ## Install
 
