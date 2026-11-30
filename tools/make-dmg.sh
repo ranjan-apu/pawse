@@ -42,7 +42,8 @@ VOL=""
 rm -f "$OUT" "$OUT.sha256"
 hdiutil convert -quiet "$RW" -format UDZO -imagekey zlib-level=9 -o "$OUT"
 hdiutil verify -quiet "$OUT"
-shasum -a 256 "$OUT" > "$OUT.sha256"
+# Basename only, so `shasum -a 256 -c Pawse-x.y.z.dmg.sha256` works wherever it is downloaded.
+( cd "$(dirname "$OUT")" && shasum -a 256 "$(basename "$OUT")" ) > "$OUT.sha256"
 
 echo "Built $OUT ($(du -h "$OUT" | awk '{print $1}'))"
 echo "$(cat "$OUT.sha256")"
