@@ -1,0 +1,58 @@
+Golden retriever photos from Wikimedia Commons.
+Resized to max 2560px. Licenses as listed; CC BY / CC BY-SA require attribution.
+
+golden-01.jpg
+  Source: https://commons.wikimedia.org/wiki/File:A_golden_retriever_on_the_beach.jpg
+  Author: Bruce Emmerling
+  License: CC BY-SA 4.0
+
+golden-02.jpg
+  Source: https://commons.wikimedia.org/wiki/File:Smiling_golden_retriever_in_a_grass_field.jpg
+  Author: Vetman212
+  License: CC BY-SA 4.0
+
+golden-03.jpg
+  Source: https://commons.wikimedia.org/wiki/File:Golden_Retriever_am_Juister_Strand.JPG
+  Author: 4028mdk09
+  License: CC BY-SA 3.0
+
+golden-04.jpg
+  Source: https://commons.wikimedia.org/wiki/File:Golden_Retriever_2020_8.jpg
+  Author: Johannnes89
+  License: CC BY-SA 4.0
+
+golden-05.jpg
+  Source: https://commons.wikimedia.org/wiki/File:Golden_Retriever_adult.jpg
+  Author: Johan Spaedtke
+  License: CC0
+
+golden-06.jpg
+  Source: https://commons.wikimedia.org/wiki/File:Golden_Retriever,_Birmingham,_United_States_(Unsplash).jpg
+  Author: Tanner Vines tannervee
+  License: CC0
+
+golden-07.jpg
+  Source: https://commons.wikimedia.org/wiki/File:Golden-retriever-1827903_1920.jpg
+  Author: RetyiRetyi
+  License: CC0
+
+golden-08.jpg
+  Source: https://commons.wikimedia.org/wiki/File:Golden-retriever-dog.jpg
+  Author: Karen Arnold
+  License: CC0
+
+golden-09.jpg
+  Source: https://commons.wikimedia.org/wiki/File:Golden_Retriever_with_a_stick_(Barras).jpg
+  Author: Barras
+  License: CC BY-SA 3.0
+
+golden-10.jpg
+  Source: https://commons.wikimedia.org/wiki/File:GoldenRetrieverRunning.jpg
+  Author: Ltshears
+  License: CC BY 3.0
+
+golden-11.jpg
+  Source: https://commons.wikimedia.org/wiki/File:Golden_retriever_stehfoto.jpg
+  Author: Dirk Vorderstraße
+  License: CC BY 3.0
+

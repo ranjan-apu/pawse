@@ -1,0 +1,567 @@
+mod config;
+mod media;
+mod meeting;
+mod overlay;
+mod settings;
+mod ui;
+mod watchdog;
+
+use std::cell::{Cell, OnceCell, RefCell};
+use std::time::{Duration, SystemTime};
+
+use objc2::rc::Retained;
+use objc2::runtime::{AnyObject, ProtocolObject, Sel};
+use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly};
+use objc2_app_kit::{
+    NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSCellImagePosition,
+    NSEventModifierFlags, NSFontWeightSemibold, NSMenu, NSMenuItem, NSPopUpButton,
+    NSSegmentedControl, NSStatusBar, NSStatusItem, NSTextField, NSVariableStatusItemLength,
+    NSWindowDelegate,
+};
+use objc2_foundation::{
+    ns_string, NSDistributedNotificationCenter, NSNotification, NSObject, NSObjectProtocol,
+    NSString, NSTimer,
+};
+
+use config::{now_secs, Config, FOREVER};
+use overlay::Overlay;
+use settings::{format_time, SettingsUi, SNOOZE_CHOICES};
+
+fn show_settings_name() -> &'static NSString {
+    ns_string!("com.pawse.app.showSettings")
+}
+
+#[derive(Clone, Copy)]
+pub enum Phase {
+    Working { due: SystemTime },
+    Snoozed,
+    Break { started: SystemTime, ends: SystemTime, preview: bool },
+}
+
+#[derive(Default)]
+pub struct Ivars {
+    config: RefCell<Config>,
+    phase: Cell<Option<Phase>>,
+    last_tick: Cell<Option<SystemTime>>,
+    locked_at: Cell<Option<SystemTime>>,
+    in_call: Cell<Option<&'static str>>,
+    before_break: Cell<Option<Phase>>,
+    status: OnceCell<Retained<NSStatusItem>>,
+    status_line: OnceCell<Retained<NSMenuItem>>,
+    snooze_menu: OnceCell<Retained<NSMenuItem>>,
+    resume_item: OnceCell<Retained<NSMenuItem>>,
+    timer: RefCell<Option<Retained<NSTimer>>>,
+    overlay: RefCell<Option<Overlay>>,
+    settings: RefCell<Option<SettingsUi>>,
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "PawseDelegate"]
+    #[ivars = Ivars]
+    pub struct Delegate;
+
+    unsafe impl NSObjectProtocol for Delegate {}
+
+    unsafe impl NSApplicationDelegate for Delegate {
+        #[unsafe(method(applicationDidFinishLaunching:))]
+        fn did_finish_launching(&self, _n: &NSNotification) {
+            self.launch();
+        }
+
+        #[unsafe(method(applicationShouldHandleReopen:hasVisibleWindows:))]
+        fn should_reopen(&self, _app: &NSApplication, _visible: bool) -> bool {
+            self.show_settings();
+            true
+        }
+    }
+
+    unsafe impl NSWindowDelegate for Delegate {
+        #[unsafe(method(windowWillClose:))]
+        fn window_will_close(&self, _n: &NSNotification) {
+            self.settings_closed();
+        }
+    }
+
+    impl Delegate {
+        #[unsafe(method(tick:))]
+        fn tick(&self, _t: &NSTimer) {
+            self.on_tick();
+        }
+
+        #[unsafe(method(takeBreak:))]
+        fn take_break(&self, _s: &AnyObject) {
+            self.start_break(false);
+        }
+
+        #[unsafe(method(previewBreak:))]
+        fn preview_break(&self, _s: &AnyObject) {
+            self.save_message();
+            self.start_break(true);
+        }
+
+        #[unsafe(method(skipBreak:))]
+        fn skip_break(&self, _s: &AnyObject) {
+            if let Some(Phase::Break { preview: false, .. }) = self.ivars().phase.get() {
+                let mut cfg = self.ivars().config.borrow_mut();
+                cfg.register_skip();
+                cfg.save();
+            }
+            self.end_break();
+        }
+
+        #[unsafe(method(snoozeMenu:))]
+        fn snooze_menu(&self, item: &NSMenuItem) {
+            self.snooze(item.tag() as u64);
+        }
+
+        #[unsafe(method(snoozeSegment:))]
+        fn snooze_segment(&self, seg: &NSSegmentedControl) {
+            if let Some(&m) = SNOOZE_CHOICES.get(seg.selectedSegment() as usize) {
+                self.snooze(m);
+            }
+        }
+
+        #[unsafe(method(resumeBreaks:))]
+        fn resume_breaks(&self, _s: &AnyObject) {
+            self.resume();
+        }
+
+        #[unsafe(method(showSettings:))]
+        fn show_settings_action(&self, _s: &AnyObject) {
+            self.show_settings();
+        }
+
+        #[unsafe(method(workChanged:))]
+        fn work_changed(&self, p: &NSPopUpButton) {
+            self.update_config(|c| c.work_min = p.selectedTag() as u64);
+            if matches!(self.ivars().phase.get(), Some(Phase::Working { .. })) {
+                self.restart_work();
+            }
+        }
+
+        #[unsafe(method(breakChanged:))]
+        fn break_changed(&self, p: &NSPopUpButton) {
+            self.update_config(|c| c.break_min = p.selectedTag() as u64);
+        }
+
+        #[unsafe(method(skipsChanged:))]
+        fn skips_changed(&self, p: &NSPopUpButton) {
+            self.update_config(|c| c.max_skips = p.selectedTag() as i64);
+        }
+
+        #[unsafe(method(skipAfterChanged:))]
+        fn skip_after_changed(&self, p: &NSPopUpButton) {
+            self.update_config(|c| c.skip_after_secs = p.selectedTag() as u64);
+        }
+
+        #[unsafe(method(backgroundChanged:))]
+        fn background_changed(&self, p: &NSPopUpButton) {
+            if p.selectedTag() == 0 {
+                self.update_config(|c| c.background = None);
+            } else if self.ivars().config.borrow().background.is_none() {
+                self.choose_background();
+            }
+            self.refresh_settings();
+            self.refresh_thumb();
+        }
+
+        #[unsafe(method(chooseBackground:))]
+        fn choose_background_action(&self, _s: &AnyObject) {
+            if self.choose_background() {
+                self.refresh_settings();
+                self.refresh_thumb();
+            }
+        }
+
+        #[unsafe(method(messageChanged:))]
+        fn message_changed(&self, _f: &NSTextField) {
+            self.save_message();
+        }
+
+        #[unsafe(method(toggleCallPause:))]
+        fn toggle_call_pause(&self, _s: &AnyObject) {
+            self.update_config(|c| c.pause_in_calls = !c.pause_in_calls);
+        }
+
+        #[unsafe(method(toggleLogin:))]
+        fn toggle_login(&self, _s: &AnyObject) {
+            config::set_launch_at_login(!config::launch_at_login());
+            self.refresh_settings();
+        }
+
+        #[unsafe(method(quit:))]
+        fn quit(&self, _s: &AnyObject) {
+            NSApplication::sharedApplication(self.mtm()).terminate(None);
+        }
+
+        #[unsafe(method(screenLocked:))]
+        fn screen_locked(&self, _n: &NSNotification) {
+            self.ivars().locked_at.set(Some(SystemTime::now()));
+        }
+
+        #[unsafe(method(screenUnlocked:))]
+        fn screen_unlocked(&self, _n: &NSNotification) {
+            if let Some(at) = self.ivars().locked_at.take() {
+                let away = SystemTime::now().duration_since(at).unwrap_or_default();
+                if away >= self.break_len()
+                    && matches!(self.ivars().phase.get(), Some(Phase::Working { .. }))
+                {
+                    self.restart_work();
+                }
+            }
+        }
+    }
+);
+
+impl Delegate {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(Ivars::default());
+        unsafe { msg_send![super(this), init] }
+    }
+
+    pub(crate) fn break_len(&self) -> Duration {
+        Duration::from_secs(self.ivars().config.borrow().break_min * 60)
+    }
+
+    pub(crate) fn update_config(&self, f: impl FnOnce(&mut Config)) {
+        {
+            let mut cfg = self.ivars().config.borrow_mut();
+            f(&mut cfg);
+            cfg.save();
+        }
+        self.refresh_settings();
+    }
+
+    fn launch(&self) {
+        let mtm = self.mtm();
+        let first_run = match Config::load() {
+            Some(cfg) => {
+                *self.ivars().config.borrow_mut() = cfg;
+                false
+            }
+            None => {
+                self.ivars().config.borrow().save();
+                true
+            }
+        };
+        if config::running_from_bundle() && (first_run || config::launch_at_login()) {
+            config::set_launch_at_login(true);
+        }
+
+        NSApplication::sharedApplication(mtm).setMainMenu(Some(&main_menu(mtm, self)));
+        let item = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
+        if let Some(button) = item.button(mtm)
+            && let Some(img) = ui::symbol("pawprint.fill", 13.0, unsafe { NSFontWeightSemibold })
+        {
+            img.setTemplate(true);
+            button.setImage(Some(&img));
+            button.setImagePosition(NSCellImagePosition::ImageLeft);
+        }
+        item.setMenu(Some(&self.build_menu(mtm)));
+        let _ = self.ivars().status.set(item);
+
+        let center = NSDistributedNotificationCenter::defaultCenter();
+        unsafe {
+            center.addObserver_selector_name_object(
+                self,
+                sel!(screenLocked:),
+                Some(ns_string!("com.apple.screenIsLocked")),
+                None,
+            );
+            center.addObserver_selector_name_object(
+                self,
+                sel!(screenUnlocked:),
+                Some(ns_string!("com.apple.screenIsUnlocked")),
+                None,
+            );
+            center.addObserver_selector_name_object(
+                self,
+                sel!(showSettings:),
+                Some(show_settings_name()),
+                None,
+            );
+        }
+
+        let snooze_until = self.ivars().config.borrow().snooze_until;
+        if snooze_until > now_secs() {
+            self.set_phase(Phase::Snoozed);
+        } else {
+            if snooze_until != 0 {
+                self.update_config(|c| c.snooze_until = 0);
+            }
+            self.restart_work();
+        }
+        if first_run {
+            self.show_settings();
+        }
+    }
+
+    fn build_menu(&self, mtm: MainThreadMarker) -> Retained<NSMenu> {
+        let menu = NSMenu::new(mtm);
+        let status_line = NSMenuItem::new(mtm);
+        status_line.setEnabled(false);
+        menu.addItem(&status_line);
+        let _ = self.ivars().status_line.set(status_line);
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
+
+        menu.addItem(&menu_item(mtm, self, "Take a Break Now", sel!(takeBreak:), ""));
+        let snooze = NSMenuItem::new(mtm);
+        snooze.setTitle(ns_string!("Pause Breaks"));
+        let sub = NSMenu::new(mtm);
+        for m in SNOOZE_CHOICES {
+            let title = if m == 0 { "Until I Resume".to_string() } else { format!("For {}", ui::minutes(m)) };
+            let item = menu_item(mtm, self, &title, sel!(snoozeMenu:), "");
+            item.setTag(m as isize);
+            sub.addItem(&item);
+        }
+        snooze.setSubmenu(Some(&sub));
+        menu.addItem(&snooze);
+        let _ = self.ivars().snooze_menu.set(snooze);
+        let resume = menu_item(mtm, self, "Resume Breaks", sel!(resumeBreaks:), "");
+        menu.addItem(&resume);
+        let _ = self.ivars().resume_item.set(resume);
+
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
+        menu.addItem(&menu_item(mtm, self, "Settings…", sel!(showSettings:), ","));
+        menu.addItem(&menu_item(mtm, self, "Quit Pawse", sel!(quit:), "q"));
+        menu
+    }
+
+    fn snooze(&self, minutes: u64) {
+        let until = if minutes == 0 { FOREVER } else { now_secs() + minutes * 60 };
+        self.update_config(|c| c.snooze_until = until);
+        self.set_phase(Phase::Snoozed);
+    }
+
+    fn resume(&self) {
+        self.update_config(|c| c.snooze_until = 0);
+        self.restart_work();
+    }
+
+    pub(crate) fn restart_work(&self) {
+        let due = SystemTime::now() + Duration::from_secs(self.ivars().config.borrow().work_min * 60);
+        self.set_phase(Phase::Working { due });
+    }
+
+    pub(crate) fn set_phase(&self, phase: Phase) {
+        self.ivars().phase.set(Some(phase));
+        self.ivars().in_call.set(None);
+        self.ivars().last_tick.set(Some(SystemTime::now()));
+        let interval = match phase {
+            Phase::Break { .. } => 1.0,
+            _ => 10.0,
+        };
+        self.schedule_timer(interval);
+        self.update_status();
+        self.refresh_settings();
+    }
+
+    fn schedule_timer(&self, interval: f64) {
+        if let Some(old) = self.ivars().timer.borrow_mut().take() {
+            old.invalidate();
+        }
+        let timer = unsafe {
+            NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+                interval,
+                self,
+                sel!(tick:),
+                None,
+                true,
+            )
+        };
+        timer.setTolerance(interval * 0.2);
+        *self.ivars().timer.borrow_mut() = Some(timer);
+    }
+
+    fn on_tick(&self) {
+        let now = SystemTime::now();
+        let gap = self
+            .ivars()
+            .last_tick
+            .replace(Some(now))
+            .and_then(|t| now.duration_since(t).ok())
+            .unwrap_or_default();
+
+        match self.ivars().phase.get() {
+            Some(Phase::Working { due }) => {
+                let locked = self.ivars().locked_at.get().is_some();
+                if gap >= self.break_len() {
+                    self.restart_work();
+                } else if now >= due && !locked {
+                    let call = if self.ivars().config.borrow().pause_in_calls {
+                        meeting::active_call()
+                    } else {
+                        None
+                    };
+                    if call.is_some() {
+                        self.ivars().in_call.set(call);
+                        self.update_status();
+                        self.refresh_settings();
+                    } else {
+                        self.start_break(false);
+                    }
+                } else {
+                    self.update_status();
+                    self.refresh_settings();
+                }
+            }
+            Some(Phase::Snoozed) => {
+                if now_secs() >= self.ivars().config.borrow().snooze_until {
+                    self.resume();
+                }
+            }
+            Some(Phase::Break { ends, .. }) => {
+                watchdog::heartbeat();
+                if now >= ends {
+                    self.end_break();
+                } else {
+                    self.update_overlay(now);
+                    self.update_status();
+                }
+            }
+            None => {}
+        }
+    }
+
+    pub(crate) fn call_status(&self) -> Option<String> {
+        self.ivars().in_call.get().map(|app| match app {
+            "Microphone" => "Microphone in use, break waits".to_string(),
+            app => format!("{app} call detected, break waits"),
+        })
+    }
+
+    pub(crate) fn status_line(&self) -> String {
+        let now = SystemTime::now();
+        match self.ivars().phase.get() {
+            Some(Phase::Working { .. }) if self.ivars().in_call.get().is_some() => {
+                self.call_status().unwrap_or_default()
+            }
+            Some(Phase::Working { due }) => {
+                let m = due.duration_since(now).unwrap_or_default().as_secs().div_ceil(60);
+                format!("Next break in {}", ui::minutes(m.max(1)))
+            }
+            Some(Phase::Snoozed) => match self.ivars().config.borrow().snooze_until {
+                FOREVER => "Breaks paused".to_string(),
+                t => format!("Breaks paused until {}", format_time(t)),
+            },
+            Some(Phase::Break { .. }) => "On a break".to_string(),
+            None => String::new(),
+        }
+    }
+
+    fn update_status(&self) {
+        let Some(item) = self.ivars().status.get() else { return };
+        let now = SystemTime::now();
+        let phase = self.ivars().phase.get();
+        let text = match phase {
+            Some(Phase::Working { .. }) if self.ivars().in_call.get().is_some() => " in call".to_string(),
+            Some(Phase::Working { due }) => {
+                format!(" {}m", due.duration_since(now).unwrap_or_default().as_secs().div_ceil(60))
+            }
+            Some(Phase::Snoozed) => " paused".to_string(),
+            Some(Phase::Break { ends, .. }) => {
+                format!(" {}", ui::mmss(ends.duration_since(now).unwrap_or_default().as_secs()))
+            }
+            None => String::new(),
+        };
+        if let Some(button) = item.button(self.mtm()) {
+            button.setTitle(&NSString::from_str(&text));
+        }
+        let snoozed = matches!(phase, Some(Phase::Snoozed));
+        if let Some(line) = self.ivars().status_line.get() {
+            line.setTitle(&NSString::from_str(&self.status_line()));
+        }
+        if let Some(i) = self.ivars().resume_item.get() {
+            i.setHidden(!snoozed);
+        }
+        if let Some(i) = self.ivars().snooze_menu.get() {
+            i.setHidden(snoozed);
+        }
+    }
+}
+
+fn menu_item(
+    mtm: MainThreadMarker,
+    target: &AnyObject,
+    title: &str,
+    action: Sel,
+    key: &str,
+) -> Retained<NSMenuItem> {
+    let item = unsafe {
+        NSMenuItem::initWithTitle_action_keyEquivalent(
+            NSMenuItem::alloc(mtm),
+            &NSString::from_str(title),
+            Some(action),
+            &NSString::from_str(key),
+        )
+    };
+    unsafe { item.setTarget(Some(target)) };
+    item
+}
+
+fn main_menu(mtm: MainThreadMarker, target: &AnyObject) -> Retained<NSMenu> {
+    let bar = NSMenu::new(mtm);
+    let app_menu = NSMenu::new(mtm);
+    app_menu.addItem(&menu_item(mtm, target, "Settings…", sel!(showSettings:), ","));
+    let edit = NSMenu::initWithTitle(NSMenu::alloc(mtm), ns_string!("Edit"));
+    for (title, action, key) in [
+        ("Undo", sel!(undo:), "z"),
+        ("Cut", sel!(cut:), "x"),
+        ("Copy", sel!(copy:), "c"),
+        ("Paste", sel!(paste:), "v"),
+        ("Select All", sel!(selectAll:), "a"),
+    ] {
+        let item = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                NSMenuItem::alloc(mtm),
+                &NSString::from_str(title),
+                Some(action),
+                &NSString::from_str(key),
+            )
+        };
+        edit.addItem(&item);
+    }
+    let window = NSMenu::initWithTitle(NSMenu::alloc(mtm), ns_string!("Window"));
+    let close = unsafe {
+        NSMenuItem::initWithTitle_action_keyEquivalent(
+            NSMenuItem::alloc(mtm),
+            ns_string!("Close"),
+            Some(sel!(performClose:)),
+            ns_string!("w"),
+        )
+    };
+    close.setKeyEquivalentModifierMask(NSEventModifierFlags::Command);
+    window.addItem(&close);
+    for sub in [app_menu, edit, window] {
+        let item = NSMenuItem::new(mtm);
+        item.setSubmenu(Some(&sub));
+        bar.addItem(&item);
+    }
+    bar
+}
+
+fn main() {
+    let _lock = match config::instance_lock() {
+        Ok(lock) => lock,
+        Err(config::AlreadyRunning) => {
+            unsafe {
+                NSDistributedNotificationCenter::defaultCenter()
+                    .postNotificationName_object_userInfo_deliverImmediately(
+                        show_settings_name(),
+                        None,
+                        None,
+                        true,
+                    );
+            }
+            return;
+        }
+    };
+    let mtm = MainThreadMarker::new().expect("must run on main thread");
+    let app = NSApplication::sharedApplication(mtm);
+    app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+    let delegate = Delegate::new(mtm);
+    app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+    app.run();
+}
