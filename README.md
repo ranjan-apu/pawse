@@ -1,12 +1,33 @@
 # Pawse
 
-A native macOS menu-bar break reminder. Every N minutes it takes over your
-screen with a muted photo slideshow, a countdown, and a rate-limited skip
-button — then gets out of the way.
+**Gentle breaks for tired eyes and a busy head.**
 
-Written in Rust against AppKit and AVFoundation through [`objc2`](https://github.com/madsmtm/objc2).
-No Swift, no Xcode project, no Electron. The released app is ~900 KB of code
-plus a bundled photo collection.
+Pawse is a small macOS menu-bar app that quietly counts down your work session,
+then briefly takes over your screen with a muted photo slideshow, a countdown,
+and a reminder to look far away, blink, stretch, and drink some water. It gives
+you a reason to step away before your eyes and your focus start to suffer — and
+when the break is over, it simply gets out of the way.
+
+No account, no sync, no telemetry. Written in Rust against AppKit and
+AVFoundation through [`objc2`](https://github.com/madsmtm/objc2) — no Swift, no
+Xcode project, no Electron. The released app is ~900 KB of code plus a bundled
+photo collection.
+
+## Why Pawse?
+
+Long hours at a screen make it easy to forget the basics: to blink, to look at
+something farther away than the monitor, and to let your mind reset. The cost
+shows up as tired, dry eyes, a tight neck, and attention that slowly frays.
+Pawse makes the healthy thing the easy thing. Instead of another badge or
+notification you can swipe away, it calmly owns the screen for a short,
+predictable pause and gives you permission to stop.
+
+- **For your eyes** — a steady, configurable rhythm nudges you to look far away and blink.
+- **For your head** — a brief break away from the task resets focus without a long context switch.
+- **Without the guilt** — breaks stay short and gentle; an emergency skip exists for the moments you truly need it, with a daily budget so it stays the exception.
+- **Without the fuss** — it lives in the menu bar, works offline, and never sends your data anywhere.
+
+## Features
 
 - **Full-screen break** across every display, at screensaver window level
 - **Slideshow** of photos and videos, customisable to your own photo, video, or folder
@@ -19,9 +40,15 @@ plus a bundled photo collection.
 
 ## Screenshots
 
-![Break screen](assets/screenshots/break-overlay.jpg)
+<p align="center">
+  <img src="assets/screenshots/break-overlay.jpg" alt="Pawse break screen" width="760">
+</p>
+<p align="center"><em>The break screen — a calm, muted slideshow with a countdown.</em></p>
 
-<img src="assets/screenshots/settings.png" width="460" alt="Settings window">
+<p align="center">
+  <img src="assets/screenshots/settings.png" alt="Pawse settings window" width="520">
+</p>
+<p align="center"><em>Settings — schedule, call detection, snooze, background, and emergency skip.</em></p>
 
 ## Install
 
@@ -49,8 +76,12 @@ Settings, or remove `~/Library/LaunchAgents/com.pawse.app.plist`.
 ### Homebrew
 
 ```sh
-brew install --cask --no-quarantine ranjan-apu/pawse/pawse
+brew tap ranjan-apu/pawse
+brew trust --tap ranjan-apu/pawse   # Homebrew requires trusting third-party taps
+brew install --cask --no-quarantine pawse
 ```
+
+The `--no-quarantine` flag is what avoids the Gatekeeper prompt above.
 
 ### From source
 
