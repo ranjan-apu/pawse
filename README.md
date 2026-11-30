@@ -1,8 +1,4 @@
-<p align="center">
-  <img src="assets/AppIcon.png" alt="Pawse logo" width="110">
-</p>
-
-# Pawse
+# <img src="assets/AppIcon.png" alt="Pawse logo" width="40" align="absmiddle"> Pawse
 
 **Gentle breaks for tired eyes and a busy head.**
 
