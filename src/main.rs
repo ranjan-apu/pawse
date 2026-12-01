@@ -408,6 +408,9 @@ impl Delegate {
                         self.start_break(false);
                     }
                 } else {
+                    if self.ivars().in_call.get().is_some() && meeting::active_call().is_none() {
+                        self.ivars().in_call.set(None);
+                    }
                     self.update_status();
                     self.refresh_settings();
                 }
