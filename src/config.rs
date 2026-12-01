@@ -25,6 +25,7 @@ pub struct Config {
     pub background: Option<PathBuf>,
     pub message: String,
     pub pause_in_calls: bool,
+    pub call_exits_break: bool,
 }
 
 impl Default for Config {
@@ -40,6 +41,7 @@ impl Default for Config {
             background: None,
             message: "Time for a break 🐶".into(),
             pause_in_calls: true,
+            call_exits_break: true,
         }
     }
 }
@@ -70,6 +72,7 @@ impl Config {
                 ("background", _) if !v.is_empty() => c.background = Some(PathBuf::from(v)),
                 ("message", _) if !v.is_empty() => c.message = v.to_string(),
                 ("pause_in_calls", Some(n)) => c.pause_in_calls = n != 0,
+                ("call_exits_break", Some(n)) => c.call_exits_break = n != 0,
                 _ => {}
             }
         }
@@ -95,7 +98,7 @@ impl Config {
             format!(
                 "work_minutes={}\nbreak_minutes={}\nskip_after_seconds={}\nmax_skips_per_day={}\n\
                  skips_used={}\nlast_skip={}\nsnooze_until={}\nbackground={}\nmessage={}\n\
-                 pause_in_calls={}\n",
+                 pause_in_calls={}\ncall_exits_break={}\n",
                 self.work_min,
                 self.break_min,
                 self.skip_after_secs,
@@ -106,6 +109,7 @@ impl Config {
                 background,
                 self.message.replace('\n', " "),
                 self.pause_in_calls as u8,
+                self.call_exits_break as u8,
             ),
         )?;
         fs::rename(tmp, config_path())

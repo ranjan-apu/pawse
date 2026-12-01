@@ -47,6 +47,7 @@ pub struct SettingsUi {
     dnd_status: Retained<NSTextField>,
     resume: Retained<NSButton>,
     call_pause: Retained<NSButton>,
+    call_exit: Retained<NSButton>,
     login: Retained<NSButton>,
 }
 
@@ -187,6 +188,11 @@ impl Delegate {
         } else {
             NSControlStateValueOff
         });
+        ui.call_exit.setState(if cfg.call_exits_break {
+            NSControlStateValueOn
+        } else {
+            NSControlStateValueOff
+        });
 
         let (dnd, snoozed) = match cfg.snooze_until {
             0 => match self.call_status() {
@@ -290,7 +296,7 @@ impl Delegate {
         root.addSubview(&sched);
 
         let dnd_top = top + 180.0 + 20.0;
-        let (dnd, c) = card(mtm, rect(left, dnd_top, COL, 218.0));
+        let (dnd, c) = card(mtm, rect(left, dnd_top, COL, 240.0));
         section(&c, "moon.fill", "Meetings & Focus");
         let call_pause = unsafe {
             NSButton::checkboxWithTitle_target_action(
@@ -306,9 +312,19 @@ impl Delegate {
         call_hint.setTextColor(Some(&secondary));
         call_hint.setFrame(rect(P + 20.0, 76.0, COL - 2.0 * P - 20.0, 16.0));
         c.addSubview(&call_hint);
+        let call_exit = unsafe {
+            NSButton::checkboxWithTitle_target_action(
+                ns_string!("Leave the break screen when a call comes in"),
+                Some(self),
+                Some(sel!(toggleCallExit:)),
+                mtm,
+            )
+        };
+        call_exit.setFrame(rect(P, 100.0, COL - 2.0 * P, 22.0));
+        c.addSubview(&call_exit);
         let desc = label(mtm, "Or pause breaks for a while:", 13.0, regular);
         desc.setTextColor(Some(&secondary));
-        desc.setFrame(rect(P, 106.0, COL - 2.0 * P, 18.0));
+        desc.setFrame(rect(P, 130.0, COL - 2.0 * P, 18.0));
         c.addSubview(&desc);
         let labels: Vec<Retained<NSString>> = SNOOZE_CHOICES
             .iter()
@@ -323,15 +339,15 @@ impl Delegate {
                 mtm,
             )
         };
-        seg.setFrame(rect(P, 134.0, COL - 2.0 * P, 28.0));
+        seg.setFrame(rect(P, 158.0, COL - 2.0 * P, 28.0));
         c.addSubview(&seg);
         let dnd_status = label(mtm, "", 13.0, medium);
-        dnd_status.setFrame(rect(P, 181.0, COL - 2.0 * P, 18.0));
+        dnd_status.setFrame(rect(P, 203.0, COL - 2.0 * P, 18.0));
         c.addSubview(&dnd_status);
-        let resume = button("Resume", sel!(resumeBreaks:), &c, control_frame(176.0, 100.0));
+        let resume = button("Resume", sel!(resumeBreaks:), &c, control_frame(198.0, 100.0));
         root.addSubview(&dnd);
 
-        let gen_top = dnd_top + 218.0 + 20.0;
+        let gen_top = dnd_top + 240.0 + 20.0;
         let gen_h = H - M - gen_top;
         let (general, c) = card(mtm, rect(left, gen_top, COL, gen_h));
         section(&c, "gearshape.fill", "General");
@@ -450,6 +466,7 @@ impl Delegate {
             dnd_status,
             resume,
             call_pause,
+            call_exit,
             login,
         }
     }

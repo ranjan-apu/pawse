@@ -32,6 +32,7 @@ predictable pause and gives you permission to stop.
 - **Full-screen break** across every display, at screensaver window level
 - **Slideshow** of photos and videos, customisable to your own photo, video, or folder
 - **Call-aware** — defers the break while Zoom, Teams, Slack, Discord, FaceTime or any app holds the mic
+- **Calls interrupt breaks** — if a call arrives while the break screen is up, Pawse steps aside so you can accept or decline it (toggle in Settings)
 - **Sleep and lock aware** — the interval restarts after a long sleep or screen lock instead of firing a stale break
 - **Emergency skip** with a daily budget and a configurable delay before the button appears
 - **Snooze** for 30 min to 4 h, or until you resume

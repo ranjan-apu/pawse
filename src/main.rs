@@ -185,6 +185,11 @@ define_class!(
             self.update_config(|c| c.pause_in_calls = !c.pause_in_calls);
         }
 
+        #[unsafe(method(toggleCallExit:))]
+        fn toggle_call_exit(&self, _s: &AnyObject) {
+            self.update_config(|c| c.call_exits_break = !c.call_exits_break);
+        }
+
         #[unsafe(method(toggleLogin:))]
         fn toggle_login(&self, _s: &AnyObject) {
             config::set_launch_at_login(!config::launch_at_login());
@@ -414,8 +419,16 @@ impl Delegate {
             }
             Some(Phase::Break { ends, .. }) => {
                 watchdog::heartbeat();
+                let call_exits_break = self.ivars().config.borrow().call_exits_break;
                 if now >= ends {
                     self.end_break();
+                } else if call_exits_break && let Some(call) = meeting::active_call() {
+                    // A call arrived while the screen was covered: get out of the way
+                    // so the user can accept or decline it.
+                    self.end_break();
+                    self.ivars().in_call.set(Some(call));
+                    self.update_status();
+                    self.refresh_settings();
                 } else {
                     self.update_overlay(now);
                     self.update_status();
