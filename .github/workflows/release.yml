@@ -1,0 +1,65 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  dmg:
+    name: Build and publish disk image
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # bundle.sh uses `git rev-list --count HEAD` as the build number.
+          fetch-depth: 0
+
+      - name: Check tag against Cargo.toml
+        run: |
+          ver=$(awk -F'"' '/^version = /{print $2; exit}' Cargo.toml)
+          if [ "v$ver" != "$GITHUB_REF_NAME" ]; then
+            echo "error: tag $GITHUB_REF_NAME does not match Cargo.toml version $ver" >&2
+            exit 1
+          fi
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build the app bundle
+        run: ./bundle.sh
+
+      - name: Build the disk image
+        run: ./tools/make-dmg.sh
+
+      - name: Verify the disk image
+        run: ( cd target && shasum -a 256 -c Pawse-*.dmg.sha256 )
+
+      - name: Derive release name
+        id: meta
+        run: echo "name=Pawse ${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Publish the release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: ${{ steps.meta.outputs.name }}
+          files: |
+            target/Pawse-*.dmg
+            target/Pawse-*.dmg.sha256
+          fail_on_unmatched_files: true
+          generate_release_notes: true
+          body: |
+            Download `Pawse-<version>.dmg`, open it, and drag
+            **Pawse** onto **Applications**. The app is not notarized, so macOS
+            blocks the first launch — allow it in **System Settings → Privacy &
+            Security → Open Anyway** (macOS 15+) or by Control-clicking the app
+            and choosing **Open** (macOS 12–14).
+
+            Verify the download with `shasum -a 256 -c Pawse-*.dmg.sha256`.

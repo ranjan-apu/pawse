@@ -57,6 +57,10 @@ Requires macOS 12 or later. Universal build (Apple Silicon and Intel).
 
 ### Disk image
 
+Releases are built and published automatically by
+[`.github/workflows/release.yml`](.github/workflows/release.yml) when a `v*`
+tag is pushed.
+
 1. Download `Pawse-<version>.dmg` from [Releases](../../releases).
 2. Open it and drag **Pawse** onto the **Applications** folder.
 3. Open Pawse from Applications.
@@ -124,3 +128,7 @@ CODESIGN_ID="Developer ID Application: Your Name (TEAMID)" ./bundle.sh
 The bundled golden retriever photos come from Wikimedia Commons and are used
 under CC BY, CC BY-SA and CC0. Per-file sources, authors and licenses are in
 [`assets/media/CREDITS.txt`](assets/media/CREDITS.txt).
+
+## License
+
+[MIT](LICENSE). Do what you like with it; attribution is appreciated.
