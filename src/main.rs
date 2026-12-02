@@ -1,4 +1,5 @@
 mod config;
+mod idle;
 mod media;
 mod meeting;
 mod overlay;
@@ -7,35 +8,51 @@ mod ui;
 mod watchdog;
 
 use std::cell::{Cell, OnceCell, RefCell};
+use std::process::Command;
+use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject, Sel};
-use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly};
+use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSCellImagePosition,
-    NSEventModifierFlags, NSFontWeightSemibold, NSMenu, NSMenuItem, NSPopUpButton,
-    NSSegmentedControl, NSStatusBar, NSStatusItem, NSTextField, NSVariableStatusItemLength,
-    NSWindowDelegate,
+    NSAlert, NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
+    NSCellImagePosition, NSEventModifierFlags, NSFontWeightSemibold, NSMenu, NSMenuItem,
+    NSModalResponseOK, NSPopUpButton, NSSegmentedControl, NSStatusBar, NSStatusItem, NSTextField,
+    NSVariableStatusItemLength, NSWindowDelegate, NSWorkspace,
 };
 use objc2_foundation::{
-    ns_string, NSDistributedNotificationCenter, NSNotification, NSObject, NSObjectProtocol,
-    NSString, NSTimer,
+    NSDistributedNotificationCenter, NSNotification, NSNotificationCenter, NSObject,
+    NSObjectProtocol, NSString, NSTimer, NSURL, ns_string,
 };
 
-use config::{now_secs, Config, FOREVER};
+use config::{Config, FOREVER, now_secs};
 use overlay::Overlay;
-use settings::{format_time, SettingsUi, SNOOZE_CHOICES};
+use settings::{SNOOZE_CHOICES, SettingsUi, format_time};
 
 fn show_settings_name() -> &'static NSString {
     ns_string!("com.pawse.app.showSettings")
 }
 
+const RELEASES_URL: &str = "https://github.com/ranjan-apu/pawse/releases/latest";
+const RELEASES_API: &str = "https://api.github.com/repos/ranjan-apu/pawse/releases/latest";
+
+/// Result of a background update check, handed to the main thread by the
+/// polling timer. `"offline"` and `"latest"` are sentinels; anything else
+/// is a newer version string.
+static UPDATE_RESULT: Mutex<Option<String>> = Mutex::new(None);
+
 #[derive(Clone, Copy)]
 pub enum Phase {
-    Working { due: SystemTime },
+    Working {
+        due: SystemTime,
+    },
     Snoozed,
-    Break { started: SystemTime, ends: SystemTime, preview: bool },
+    Break {
+        started: SystemTime,
+        ends: SystemTime,
+        preview: bool,
+    },
 }
 
 #[derive(Default)]
@@ -46,6 +63,10 @@ pub struct Ivars {
     locked_at: Cell<Option<SystemTime>>,
     in_call: Cell<Option<&'static str>>,
     before_break: Cell<Option<Phase>>,
+    /// Consecutive ticks that an unknown app has held the microphone.
+    mic_streak: Cell<u32>,
+    update_busy: Cell<bool>,
+    update_timer: RefCell<Option<Retained<NSTimer>>>,
     status: OnceCell<Retained<NSStatusItem>>,
     status_line: OnceCell<Retained<NSMenuItem>>,
     snooze_menu: OnceCell<Retained<NSMenuItem>>,
@@ -75,6 +96,11 @@ define_class!(
             self.show_settings();
             true
         }
+
+        #[unsafe(method(applicationSupportsSecureRestorableState))]
+        fn supports_secure_restorable_state(&self) -> bool {
+            true
+        }
     }
 
     unsafe impl NSWindowDelegate for Delegate {
@@ -102,8 +128,19 @@ define_class!(
         }
 
         #[unsafe(method(skipBreak:))]
-        fn skip_break(&self, _s: &AnyObject) {
-            if let Some(Phase::Break { preview: false, .. }) = self.ivars().phase.get() {
+        fn skip_break(&self, _s: Option<&AnyObject>) {
+            if let Some(Phase::Break { started, preview: false, .. }) = self.ivars().phase.get() {
+                let (skip_after, skips_left) = {
+                    let cfg = self.ivars().config.borrow();
+                    (cfg.skip_after_secs, cfg.skips_left())
+                };
+                // Esc key presses land here too, so honour the same delay and
+                // daily budget as the on-screen Skip button.
+                let elapsed =
+                    SystemTime::now().duration_since(started).unwrap_or_default().as_secs();
+                if elapsed < skip_after || skips_left == Some(0) {
+                    return;
+                }
                 let mut cfg = self.ivars().config.borrow_mut();
                 cfg.register_skip();
                 cfg.save();
@@ -196,6 +233,26 @@ define_class!(
             self.refresh_settings();
         }
 
+        #[unsafe(method(toggleNatural:))]
+        fn toggle_natural(&self, _s: &AnyObject) {
+            self.update_config(|c| c.natural_breaks = !c.natural_breaks);
+        }
+
+        #[unsafe(method(resetSkips:))]
+        fn reset_skips(&self, _s: &AnyObject) {
+            self.update_config(|c| c.reset_skips());
+        }
+
+        #[unsafe(method(checkUpdates:))]
+        fn check_updates(&self, _s: &AnyObject) {
+            self.start_update_check();
+        }
+
+        #[unsafe(method(updatePoll:))]
+        fn update_poll(&self, _t: &NSTimer) {
+            self.finish_update_check();
+        }
+
         #[unsafe(method(quit:))]
         fn quit(&self, _s: &AnyObject) {
             NSApplication::sharedApplication(self.mtm()).terminate(None);
@@ -216,6 +273,14 @@ define_class!(
                     self.restart_work();
                 }
             }
+        }
+
+        #[unsafe(method(screensChanged:))]
+        fn screens_changed(&self, _n: &NSNotification) {
+            // A display was plugged in, unplugged or reconfigured. If the
+            // break overlay is up, rebuild it so every current screen is
+            // covered.
+            self.rebuild_overlay();
         }
     }
 );
@@ -287,6 +352,14 @@ impl Delegate {
                 Some(show_settings_name()),
                 None,
             );
+            NSNotificationCenter::defaultCenter().addObserver_selector_name_object(
+                self,
+                sel!(screensChanged:),
+                Some(ns_string!(
+                    "NSApplicationDidChangeScreenParametersNotification"
+                )),
+                None,
+            );
         }
 
         let snooze_until = self.ivars().config.borrow().snooze_until;
@@ -311,12 +384,22 @@ impl Delegate {
         let _ = self.ivars().status_line.set(status_line);
         menu.addItem(&NSMenuItem::separatorItem(mtm));
 
-        menu.addItem(&menu_item(mtm, self, "Take a Break Now", sel!(takeBreak:), ""));
+        menu.addItem(&menu_item(
+            mtm,
+            self,
+            "Take a Break Now",
+            sel!(takeBreak:),
+            "",
+        ));
         let snooze = NSMenuItem::new(mtm);
         snooze.setTitle(ns_string!("Pause Breaks"));
         let sub = NSMenu::new(mtm);
         for m in SNOOZE_CHOICES {
-            let title = if m == 0 { "Until I Resume".to_string() } else { format!("For {}", ui::minutes(m)) };
+            let title = if m == 0 {
+                "Until I Resume".to_string()
+            } else {
+                format!("For {}", ui::minutes(m))
+            };
             let item = menu_item(mtm, self, &title, sel!(snoozeMenu:), "");
             item.setTag(m as isize);
             sub.addItem(&item);
@@ -329,13 +412,24 @@ impl Delegate {
         let _ = self.ivars().resume_item.set(resume);
 
         menu.addItem(&NSMenuItem::separatorItem(mtm));
+        menu.addItem(&menu_item(
+            mtm,
+            self,
+            "Check for Updates…",
+            sel!(checkUpdates:),
+            "",
+        ));
         menu.addItem(&menu_item(mtm, self, "Settings…", sel!(showSettings:), ","));
         menu.addItem(&menu_item(mtm, self, "Quit Pawse", sel!(quit:), "q"));
         menu
     }
 
     fn snooze(&self, minutes: u64) {
-        let until = if minutes == 0 { FOREVER } else { now_secs() + minutes * 60 };
+        let until = if minutes == 0 {
+            FOREVER
+        } else {
+            now_secs() + minutes * 60
+        };
         self.update_config(|c| c.snooze_until = until);
         self.set_phase(Phase::Snoozed);
     }
@@ -346,7 +440,8 @@ impl Delegate {
     }
 
     pub(crate) fn restart_work(&self) {
-        let due = SystemTime::now() + Duration::from_secs(self.ivars().config.borrow().work_min * 60);
+        let due =
+            SystemTime::now() + Duration::from_secs(self.ivars().config.borrow().work_min * 60);
         self.set_phase(Phase::Working { due });
     }
 
@@ -400,14 +495,34 @@ impl Delegate {
                     } else {
                         None
                     };
-                    if call.is_some() {
-                        self.ivars().in_call.set(call);
-                        self.update_status();
-                        self.refresh_settings();
-                    } else {
-                        self.start_break(false);
+                    match call {
+                        Some(app) => {
+                            // An unknown app holding the microphone gets a
+                            // second tick of trust, so a brief audio blip
+                            // does not defer the break.
+                            let streak = self.ivars().mic_streak.get().saturating_add(1);
+                            self.ivars().mic_streak.set(streak);
+                            self.ivars().in_call.set(Some(app));
+                            if app != "Microphone" || streak >= 2 {
+                                self.update_status();
+                                self.refresh_settings();
+                            }
+                        }
+                        None => {
+                            self.ivars().mic_streak.set(0);
+                            let natural = self.ivars().config.borrow().natural_breaks;
+                            if natural && idle::idle_secs() >= self.break_len().as_secs() as f64 {
+                                // The user has been away from input that long
+                                // already: the absence was the break, so
+                                // restart the interval instead.
+                                self.restart_work();
+                            } else {
+                                self.start_break(false);
+                            }
+                        }
                     }
                 } else {
+                    self.ivars().mic_streak.set(0);
                     if self.ivars().in_call.get().is_some() && meeting::active_call().is_none() {
                         self.ivars().in_call.set(None);
                     }
@@ -420,10 +535,13 @@ impl Delegate {
                     self.resume();
                 }
             }
-            Some(Phase::Break { ends, .. }) => {
+            Some(Phase::Break { ends, preview, .. }) => {
                 watchdog::heartbeat();
                 let call_exits_break = self.ivars().config.borrow().call_exits_break;
                 if now >= ends {
+                    if !preview {
+                        self.update_config(|c| c.record_break());
+                    }
                     self.end_break();
                 } else if call_exits_break && let Some(call) = meeting::active_call() {
                     // A call arrived while the screen was covered: get out of the way
@@ -455,7 +573,11 @@ impl Delegate {
                 self.call_status().unwrap_or_default()
             }
             Some(Phase::Working { due }) => {
-                let m = due.duration_since(now).unwrap_or_default().as_secs().div_ceil(60);
+                let m = due
+                    .duration_since(now)
+                    .unwrap_or_default()
+                    .as_secs()
+                    .div_ceil(60);
                 format!("Next break in {}", ui::minutes(m.max(1)))
             }
             Some(Phase::Snoozed) => match self.ivars().config.borrow().snooze_until {
@@ -467,18 +589,100 @@ impl Delegate {
         }
     }
 
+    /// Kick off a manual update check: a background curl of the GitHub
+    /// releases API, polled from the main thread by a short timer.
+    fn start_update_check(&self) {
+        if self.ivars().update_busy.get() {
+            return;
+        }
+        self.ivars().update_busy.set(true);
+        let timer = unsafe {
+            NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+                0.5,
+                self,
+                sel!(updatePoll:),
+                None,
+                true,
+            )
+        };
+        *self.ivars().update_timer.borrow_mut() = Some(timer);
+        std::thread::spawn(|| {
+            let result = latest_release();
+            *UPDATE_RESULT.lock().unwrap() = Some(result);
+        });
+    }
+
+    fn finish_update_check(&self) {
+        let Some(result) = UPDATE_RESULT.lock().unwrap().take() else {
+            return;
+        };
+        if let Some(t) = self.ivars().update_timer.borrow_mut().take() {
+            t.invalidate();
+        }
+        self.ivars().update_busy.set(false);
+        self.show_update_alert(&result);
+    }
+
+    fn show_update_alert(&self, result: &str) {
+        let mtm = self.mtm();
+        let current = env!("CARGO_PKG_VERSION");
+        let alert = NSAlert::new(mtm);
+        match result {
+            "offline" => {
+                alert.setMessageText(&NSString::from_str("Could not check for updates"));
+                alert.setInformativeText(&NSString::from_str(
+                    "Check your internet connection and try again.",
+                ));
+            }
+            "latest" => {
+                alert.setMessageText(&NSString::from_str("Pawse is up to date"));
+                alert.setInformativeText(&NSString::from_str(&format!(
+                    "Pawse {current} is the newest released version."
+                )));
+            }
+            latest => {
+                alert.setMessageText(&NSString::from_str(&format!("Pawse {latest} is available")));
+                alert.setInformativeText(&NSString::from_str(&format!(
+                    "You have Pawse {current}. Download the new version from GitHub."
+                )));
+                alert.addButtonWithTitle(&NSString::from_str("View Release"));
+                alert.addButtonWithTitle(&NSString::from_str("Later"));
+                if alert.runModal() == NSModalResponseOK
+                    && let Some(url) = NSURL::URLWithString(&NSString::from_str(RELEASES_URL))
+                {
+                    let _ = NSWorkspace::sharedWorkspace().openURL(&url);
+                }
+                return;
+            }
+        }
+        let _ = alert.runModal();
+    }
+
     fn update_status(&self) {
-        let Some(item) = self.ivars().status.get() else { return };
+        let Some(item) = self.ivars().status.get() else {
+            return;
+        };
         let now = SystemTime::now();
         let phase = self.ivars().phase.get();
         let text = match phase {
-            Some(Phase::Working { .. }) if self.ivars().in_call.get().is_some() => " in call".to_string(),
+            Some(Phase::Working { .. }) if self.ivars().in_call.get().is_some() => {
+                " in call".to_string()
+            }
             Some(Phase::Working { due }) => {
-                format!(" {}m", due.duration_since(now).unwrap_or_default().as_secs().div_ceil(60))
+                format!(
+                    " {}m",
+                    due.duration_since(now)
+                        .unwrap_or_default()
+                        .as_secs()
+                        .div_ceil(60)
+                )
             }
             Some(Phase::Snoozed) => " paused".to_string(),
             Some(Phase::Break { ends, .. }) => {
-                format!(" {}", ui::mmss(ends.duration_since(now).unwrap_or_default().as_secs()))
+                format!(
+                    " {}",
+                    ui::mmss(ends.duration_since(now).unwrap_or_default().as_secs())
+                )
             }
             None => String::new(),
         };
@@ -520,7 +724,20 @@ fn menu_item(
 fn main_menu(mtm: MainThreadMarker, target: &AnyObject) -> Retained<NSMenu> {
     let bar = NSMenu::new(mtm);
     let app_menu = NSMenu::new(mtm);
-    app_menu.addItem(&menu_item(mtm, target, "Settings…", sel!(showSettings:), ","));
+    app_menu.addItem(&menu_item(
+        mtm,
+        target,
+        "Check for Updates…",
+        sel!(checkUpdates:),
+        "",
+    ));
+    app_menu.addItem(&menu_item(
+        mtm,
+        target,
+        "Settings…",
+        sel!(showSettings:),
+        ",",
+    ));
     let edit = NSMenu::initWithTitle(NSMenu::alloc(mtm), ns_string!("Edit"));
     for (title, action, key) in [
         ("Undo", sel!(undo:), "z"),
@@ -558,6 +775,49 @@ fn main_menu(mtm: MainThreadMarker, target: &AnyObject) -> Retained<NSMenu> {
     bar
 }
 
+/// Fetch the latest release tag from GitHub and compare it with this build.
+/// Returns `"offline"`, `"latest"`, or a newer version number.
+fn latest_release() -> String {
+    let out = Command::new("curl")
+        .args(["-sfL", "--max-time", "10", RELEASES_API])
+        .output();
+    let body = match out {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
+        _ => return "offline".into(),
+    };
+    let tag = tag_from_json(&body);
+    let latest = tag.trim_start_matches('v');
+    if latest.is_empty() {
+        "offline".into()
+    } else if is_newer(latest, env!("CARGO_PKG_VERSION")) {
+        latest.into()
+    } else {
+        "latest".into()
+    }
+}
+
+/// Pull the release tag out of the pretty-printed GitHub API response.
+fn tag_from_json(body: &str) -> String {
+    body.lines()
+        .find_map(|l| {
+            let (k, v) = l.split_once(": ")?;
+            // `  "tag_name": "v0.1.0",` — take the quoted value only.
+            k.contains("tag_name")
+                .then(|| v.split('"').nth(1).unwrap_or("").to_string())
+        })
+        .unwrap_or_default()
+}
+
+/// Dotted-numeric version comparison; missing parts count as zero.
+fn is_newer(candidate: &str, current: &str) -> bool {
+    let nums = |s: &str| -> Vec<u64> { s.split('.').filter_map(|p| p.parse().ok()).collect() };
+    let (mut a, mut b) = (nums(candidate), nums(current));
+    let n = a.len().max(b.len());
+    a.resize(n, 0);
+    b.resize(n, 0);
+    a > b
+}
+
 fn main() {
     let _lock = match config::instance_lock() {
         Ok(lock) => lock,
@@ -580,4 +840,31 @@ fn main() {
     let delegate = Delegate::new(mtm);
     app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
     app.run();
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn version_comparison() {
+        let f = super::is_newer;
+        assert!(f("0.2.0", "0.1.0"));
+        assert!(f("1.0", "0.9.9"));
+        assert!(f("0.1.1", "0.1"));
+        assert!(!f("0.1.0", "0.1.0"));
+        assert!(!f("0.1.0", "0.2.0"));
+        assert!(!f("0.1", "0.1.0"));
+        assert!(!f("garbage", "0.1.0"));
+    }
+
+    #[test]
+    fn tag_is_read_from_the_github_response() {
+        let body = r#"{
+  "url": "https://api.github.com/repos/ranjan-apu/pawse/releases/1",
+  "tag_name": "v0.2.0",
+  "name": "Pawse 0.2.0"
+}"#;
+        assert_eq!(super::tag_from_json(body), "v0.2.0");
+        assert_eq!(super::tag_from_json("{}"), "");
+        assert_eq!(super::tag_from_json(""), "");
+    }
 }

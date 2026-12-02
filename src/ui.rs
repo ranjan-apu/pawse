@@ -1,6 +1,6 @@
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Sel};
-use objc2::{define_class, MainThreadMarker, MainThreadOnly};
+use objc2::{MainThreadMarker, MainThreadOnly, define_class};
 use objc2_app_kit::{
     NSBox, NSBoxType, NSColor, NSFont, NSFontWeight, NSImage, NSImageSymbolConfiguration,
     NSImageView, NSLineBreakMode, NSPopUpButton, NSTextField, NSTitlePosition, NSView,
@@ -32,7 +32,12 @@ pub fn rect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
     NSRect::new(NSPoint::new(x, y), NSSize::new(w, h))
 }
 
-pub fn label(mtm: MainThreadMarker, text: &str, size: f64, weight: NSFontWeight) -> Retained<NSTextField> {
+pub fn label(
+    mtm: MainThreadMarker,
+    text: &str,
+    size: f64,
+    weight: NSFontWeight,
+) -> Retained<NSTextField> {
     let l = NSTextField::labelWithString(&NSString::from_str(text), mtm);
     l.setFont(Some(&NSFont::systemFontOfSize_weight(size, weight)));
     l.setLineBreakMode(NSLineBreakMode::ByTruncatingMiddle);

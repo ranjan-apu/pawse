@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2::{sel, AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly};
+use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, sel};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSButton, NSColor,
     NSControlStateValueOff, NSControlStateValueOn, NSFontWeightBold, NSFontWeightMedium,
@@ -12,12 +12,12 @@ use objc2_app_kit::{
     NSVisualEffectView, NSWindow, NSWindowStyleMask, NSWindowTitleVisibility,
 };
 use objc2_foundation::{
-    ns_string, NSArray, NSDate, NSDateFormatter, NSDateFormatterStyle, NSString,
+    NSArray, NSDate, NSDateFormatter, NSDateFormatterStyle, NSString, NSUserDefaults, ns_string,
 };
 
 use crate::config::{self, FOREVER, UNLIMITED};
 use crate::ui::{card, flipped, label, minutes, popup, rect, set_layer_image, symbol_view};
-use crate::{media, Delegate, Phase};
+use crate::{Delegate, Phase, media};
 
 pub const SNOOZE_CHOICES: [u64; 5] = [30, 60, 120, 240, 0];
 const WORK_CHOICES: [u64; 10] = [15, 20, 25, 30, 40, 45, 50, 60, 90, 120];
@@ -26,7 +26,7 @@ const SKIP_CHOICES: [i64; 6] = [0, 1, 2, 3, 5, UNLIMITED];
 const SKIP_AFTER_CHOICES: [u64; 6] = [0, 15, 30, 60, 120, 300];
 
 const W: f64 = 860.0;
-const H: f64 = 746.0;
+const H: f64 = 800.0;
 const M: f64 = 24.0;
 const COL: f64 = 394.0;
 const P: f64 = 18.0;
@@ -49,6 +49,8 @@ pub struct SettingsUi {
     call_pause: Retained<NSButton>,
     call_exit: Retained<NSButton>,
     login: Retained<NSButton>,
+    natural: Retained<NSButton>,
+    stats: Retained<NSTextField>,
 }
 
 impl Delegate {
@@ -96,7 +98,11 @@ impl Delegate {
         };
         let text = text.trim();
         let mut cfg = self.ivars().config.borrow_mut();
-        let new = if text.is_empty() { config::Config::default().message } else { text.to_string() };
+        let new = if text.is_empty() {
+            config::Config::default().message
+        } else {
+            text.to_string()
+        };
         if cfg.message != new {
             cfg.message = new;
             cfg.save();
@@ -116,7 +122,9 @@ impl Delegate {
         if panel.runModal() != NSModalResponseOK {
             return false;
         }
-        let Some(path) = panel.URL().and_then(|u| u.path()) else { return false };
+        let Some(path) = panel.URL().and_then(|u| u.path()) else {
+            return false;
+        };
         let path = PathBuf::from(path.to_string());
         if media::custom(&path).is_empty() {
             return false;
@@ -131,15 +139,12 @@ impl Delegate {
         let guard = self.ivars().settings.borrow();
         let Some(ui) = guard.as_ref() else { return };
         let files = media::resolve(self.ivars().config.borrow().background.as_deref());
-        let image = files
-            .iter()
-            .find(|p| media::is_image(p))
-            .and_then(|p| {
-                NSImage::initWithContentsOfFile(
-                    NSImage::alloc(),
-                    &NSString::from_str(&p.to_string_lossy()),
-                )
-            });
+        let image = files.iter().find(|p| media::is_image(p)).and_then(|p| {
+            NSImage::initWithContentsOfFile(
+                NSImage::alloc(),
+                &NSString::from_str(&p.to_string_lossy()),
+            )
+        });
         set_layer_image(&ui.thumb, image.as_deref());
     }
 
@@ -150,16 +155,22 @@ impl Delegate {
 
         select_or_add(&ui.work, cfg.work_min as isize, || minutes(cfg.work_min));
         select_or_add(&ui.brk, cfg.break_min as isize, || minutes(cfg.break_min));
-        select_or_add(&ui.skips, cfg.max_skips as isize, || format!("{} per day", cfg.max_skips));
+        select_or_add(&ui.skips, cfg.max_skips as isize, || {
+            format!("{} per day", cfg.max_skips)
+        });
         select_or_add(&ui.skip_after, cfg.skip_after_secs as isize, || {
             format!("{} seconds", cfg.skip_after_secs)
         });
-        ui.background.selectItemWithTag(cfg.background.is_some() as isize);
+        ui.background
+            .selectItemWithTag(cfg.background.is_some() as isize);
 
         let bg_text = match &cfg.background {
             None => format!("Built-in collection · {} items", media::builtin().len()),
             Some(p) => {
-                let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let name = p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
                 if p.is_dir() {
                     format!("📁 {name} · {} items", media::custom(p).len())
                 } else {
@@ -175,7 +186,10 @@ impl Delegate {
         let used = match cfg.max_skips {
             0 => "Strict mode, no skips".to_string(),
             UNLIMITED => format!("{} used today", cfg.skips_used_today()),
-            max => format!("{} of {max} used today", cfg.skips_used_today().min(max as u64)),
+            max => format!(
+                "{} of {max} used today",
+                cfg.skips_used_today().min(max as u64)
+            ),
         };
         ui.skips_used.setStringValue(&NSString::from_str(&used));
         ui.login.setState(if config::launch_at_login() {
@@ -193,11 +207,24 @@ impl Delegate {
         } else {
             NSControlStateValueOff
         });
+        ui.natural.setState(if cfg.natural_breaks {
+            NSControlStateValueOn
+        } else {
+            NSControlStateValueOff
+        });
+        let taken = cfg.breaks_today_count();
+        ui.stats.setStringValue(&NSString::from_str(&format!(
+            "Today: {taken} {} · {} skipped",
+            if taken == 1 { "break" } else { "breaks" },
+            cfg.skips_used_today()
+        )));
 
         let (dnd, snoozed) = match cfg.snooze_until {
             0 => match self.call_status() {
                 Some(s) => (s, false),
-                None if cfg.pause_in_calls => ("Breaks are on · watching for calls".to_string(), false),
+                None if cfg.pause_in_calls => {
+                    ("Breaks are on · watching for calls".to_string(), false)
+                }
                 None => ("Breaks are on".to_string(), false),
             },
             FOREVER => ("Paused until you resume".to_string(), true),
@@ -205,7 +232,8 @@ impl Delegate {
         };
         ui.dnd_status.setStringValue(&NSString::from_str(&dnd));
         ui.resume.setHidden(!snoozed);
-        ui.next_label.setStringValue(&NSString::from_str(&self.status_line()));
+        ui.next_label
+            .setStringValue(&NSString::from_str(&self.status_line()));
     }
 
     fn build_settings(&self, mtm: MainThreadMarker) -> SettingsUi {
@@ -228,7 +256,8 @@ impl Delegate {
         window.setMovableByWindowBackground(true);
         window.setDelegate(Some(ProtocolObject::from_ref(self)));
 
-        let bg = NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(mtm), rect(0.0, 0.0, W, H));
+        let bg =
+            NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(mtm), rect(0.0, 0.0, W, H));
         bg.setMaterial(NSVisualEffectMaterial::UnderWindowBackground);
         bg.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
         bg.setState(NSVisualEffectState::FollowsWindowActiveState);
@@ -243,7 +272,14 @@ impl Delegate {
         let medium = unsafe { NSFontWeightMedium };
         let regular = unsafe { NSFontWeightRegular };
 
-        root.addSubview(&symbol_view(mtm, "pawprint.fill", 30.0, bold, &accent, rect(M, 40.0, 44.0, 44.0)));
+        root.addSubview(&symbol_view(
+            mtm,
+            "pawprint.fill",
+            30.0,
+            bold,
+            &accent,
+            rect(M, 40.0, 44.0, 44.0),
+        ));
         let title = label(mtm, "Pawse", 26.0, bold);
         title.setFrame(rect(M + 54.0, 38.0, 200.0, 32.0));
         root.addSubview(&title);
@@ -257,7 +293,14 @@ impl Delegate {
         root.addSubview(&next_label);
 
         let section = |content: &NSView, symbol: &str, text: &str| {
-            content.addSubview(&symbol_view(mtm, symbol, 15.0, semibold, &accent, rect(P, 16.0, 22.0, 22.0)));
+            content.addSubview(&symbol_view(
+                mtm,
+                symbol,
+                15.0,
+                semibold,
+                &accent,
+                rect(P, 16.0, 22.0, 22.0),
+            ));
             let t = label(mtm, text, 15.0, semibold);
             t.setFrame(rect(P + 30.0, 17.0, COL - 2.0 * P - 30.0, 20.0));
             content.addSubview(&t);
@@ -270,7 +313,12 @@ impl Delegate {
         let control_frame = |y: f64, w: f64| rect(COL - P - w, y, w, 28.0);
         let button = |title: &str, action, content: &NSView, frame| {
             let b = unsafe {
-                NSButton::buttonWithTitle_target_action(&NSString::from_str(title), Some(self), Some(action), mtm)
+                NSButton::buttonWithTitle_target_action(
+                    &NSString::from_str(title),
+                    Some(self),
+                    Some(action),
+                    mtm,
+                )
             };
             b.setFrame(frame);
             content.addSubview(&b);
@@ -281,21 +329,49 @@ impl Delegate {
         let right = M + COL + M;
         let top = 112.0;
 
-        let (sched, c) = card(mtm, rect(left, top, COL, 180.0));
+        let (sched, c) = card(mtm, rect(left, top, COL, 210.0));
         section(&c, "timer", "Schedule");
         row_label(&c, 52.0, "Break every");
-        let work_items: Vec<_> = WORK_CHOICES.iter().map(|&m| (minutes(m), m as isize)).collect();
-        let work = popup(mtm, control_frame(52.0, CW), &work_items, self, sel!(workChanged:));
+        let work_items: Vec<_> = WORK_CHOICES
+            .iter()
+            .map(|&m| (minutes(m), m as isize))
+            .collect();
+        let work = popup(
+            mtm,
+            control_frame(52.0, CW),
+            &work_items,
+            self,
+            sel!(workChanged:),
+        );
         c.addSubview(&work);
         row_label(&c, 92.0, "Break length");
-        let break_items: Vec<_> = BREAK_CHOICES.iter().map(|&m| (minutes(m), m as isize)).collect();
-        let brk = popup(mtm, control_frame(92.0, CW), &break_items, self, sel!(breakChanged:));
+        let break_items: Vec<_> = BREAK_CHOICES
+            .iter()
+            .map(|&m| (minutes(m), m as isize))
+            .collect();
+        let brk = popup(
+            mtm,
+            control_frame(92.0, CW),
+            &break_items,
+            self,
+            sel!(breakChanged:),
+        );
         c.addSubview(&brk);
         row_label(&c, 132.0, "Need a break right now?");
-        button("Start Break", sel!(takeBreak:), &c, control_frame(132.0, CW));
+        button(
+            "Start Break",
+            sel!(takeBreak:),
+            &c,
+            control_frame(132.0, CW),
+        );
+        let stats = label(mtm, "", 13.0, medium);
+        stats.setTextColor(Some(&secondary));
+        stats.setAlignment(NSTextAlignment::Center);
+        stats.setFrame(rect(P, 176.0, COL - 2.0 * P, 18.0));
+        c.addSubview(&stats);
         root.addSubview(&sched);
 
-        let dnd_top = top + 180.0 + 20.0;
+        let dnd_top = top + 210.0 + 20.0;
         let (dnd, c) = card(mtm, rect(left, dnd_top, COL, 240.0));
         section(&c, "moon.fill", "Meetings & Focus");
         let call_pause = unsafe {
@@ -308,7 +384,12 @@ impl Delegate {
         };
         call_pause.setFrame(rect(P, 50.0, COL - 2.0 * P, 22.0));
         c.addSubview(&call_pause);
-        let call_hint = label(mtm, "Works even if you're muted with the camera off.", 12.0, regular);
+        let call_hint = label(
+            mtm,
+            "Works even if you're muted with the camera off.",
+            12.0,
+            regular,
+        );
         call_hint.setTextColor(Some(&secondary));
         call_hint.setFrame(rect(P + 20.0, 76.0, COL - 2.0 * P - 20.0, 16.0));
         c.addSubview(&call_hint);
@@ -328,7 +409,13 @@ impl Delegate {
         c.addSubview(&desc);
         let labels: Vec<Retained<NSString>> = SNOOZE_CHOICES
             .iter()
-            .map(|&m| NSString::from_str(&if m == 0 { "Until I resume".into() } else { minutes(m) }))
+            .map(|&m| {
+                NSString::from_str(&if m == 0 {
+                    "Until I resume".into()
+                } else {
+                    minutes(m)
+                })
+            })
             .collect();
         let seg = unsafe {
             NSSegmentedControl::segmentedControlWithLabels_trackingMode_target_action(
@@ -344,7 +431,12 @@ impl Delegate {
         let dnd_status = label(mtm, "", 13.0, medium);
         dnd_status.setFrame(rect(P, 203.0, COL - 2.0 * P, 18.0));
         c.addSubview(&dnd_status);
-        let resume = button("Resume", sel!(resumeBreaks:), &c, control_frame(198.0, 100.0));
+        let resume = button(
+            "Resume",
+            sel!(resumeBreaks:),
+            &c,
+            control_frame(198.0, 100.0),
+        );
         root.addSubview(&dnd);
 
         let gen_top = dnd_top + 240.0 + 20.0;
@@ -361,15 +453,40 @@ impl Delegate {
         };
         login.setFrame(rect(P, 54.0, COL - 2.0 * P, 22.0));
         c.addSubview(&login);
-        let hint = label(mtm, "Timer restarts after sleep or a long screen lock.", 12.0, regular);
+        let natural = unsafe {
+            NSButton::checkboxWithTitle_target_action(
+                ns_string!("Natural breaks: a long absence counts as a break"),
+                Some(self),
+                Some(sel!(toggleNatural:)),
+                mtm,
+            )
+        };
+        natural.setFrame(rect(P, 80.0, COL - 2.0 * P, 22.0));
+        c.addSubview(&natural);
+        let hint = label(
+            mtm,
+            "Timer restarts after sleep, a screen lock or a long pause.",
+            12.0,
+            regular,
+        );
         hint.setTextColor(Some(&secondary));
-        hint.setFrame(rect(P, 86.0, COL - 2.0 * P, 16.0));
+        hint.setFrame(rect(P, 112.0, COL - 2.0 * P, 16.0));
         c.addSubview(&hint);
-        let version = label(mtm, concat!("Version ", env!("CARGO_PKG_VERSION")), 12.0, regular);
+        let version = label(
+            mtm,
+            concat!("Version ", env!("CARGO_PKG_VERSION")),
+            12.0,
+            regular,
+        );
         version.setTextColor(Some(&secondary));
         version.setFrame(rect(P, gen_h - 37.0, 150.0, 16.0));
         c.addSubview(&version);
-        button("Quit Pawse", sel!(quit:), &c, control_frame(gen_h - 44.0, 110.0));
+        button(
+            "Quit Pawse",
+            sel!(quit:),
+            &c,
+            control_frame(gen_h - 44.0, 110.0),
+        );
         root.addSubview(&general);
 
         let screen_h = 408.0;
@@ -379,7 +496,10 @@ impl Delegate {
         let background = popup(
             mtm,
             control_frame(52.0, CW + 40.0),
-            &[("Golden Retrievers".into(), 0), ("My photo, video or folder".into(), 1)],
+            &[
+                ("Golden Retrievers".into(), 0),
+                ("My photo, video or folder".into(), 1),
+            ],
             self,
             sel!(backgroundChanged:),
         );
@@ -388,7 +508,12 @@ impl Delegate {
         bg_path.setTextColor(Some(&secondary));
         bg_path.setFrame(rect(P, 97.0, COL - 2.0 * P - 110.0, 16.0));
         c.addSubview(&bg_path);
-        button("Choose…", sel!(chooseBackground:), &c, control_frame(92.0, 100.0));
+        button(
+            "Choose…",
+            sel!(chooseBackground:),
+            &c,
+            control_frame(92.0, 100.0),
+        );
         row_label(&c, 132.0, "Message");
         let message = NSTextField::textFieldWithString(ns_string!(""), mtm);
         message.setFrame(rect(COL - P - (CW + 40.0), 133.0, CW + 40.0, 24.0));
@@ -409,7 +534,12 @@ impl Delegate {
         note.setTextColor(Some(&secondary));
         note.setFrame(rect(P, 368.0, COL - 2.0 * P - 110.0, 16.0));
         c.addSubview(&note);
-        button("Preview", sel!(previewBreak:), &c, control_frame(362.0, 100.0));
+        button(
+            "Preview",
+            sel!(previewBreak:),
+            &c,
+            control_frame(362.0, 100.0),
+        );
         root.addSubview(&screen);
 
         let skip_top = top + screen_h + 20.0;
@@ -427,7 +557,13 @@ impl Delegate {
                 (t, n as isize)
             })
             .collect();
-        let skips = popup(mtm, control_frame(52.0, CW), &skip_items, self, sel!(skipsChanged:));
+        let skips = popup(
+            mtm,
+            control_frame(52.0, CW),
+            &skip_items,
+            self,
+            sel!(skipsChanged:),
+        );
         c.addSubview(&skips);
         row_label(&c, 92.0, "Show Skip button after");
         let after_items: Vec<_> = SKIP_AFTER_CHOICES
@@ -441,16 +577,38 @@ impl Delegate {
                 (t, s as isize)
             })
             .collect();
-        let skip_after = popup(mtm, control_frame(92.0, CW), &after_items, self, sel!(skipAfterChanged:));
+        let skip_after = popup(
+            mtm,
+            control_frame(92.0, CW),
+            &after_items,
+            self,
+            sel!(skipAfterChanged:),
+        );
         c.addSubview(&skip_after);
         row_label(&c, 132.0, "Today");
         let skips_used = label(mtm, "", 13.0, medium);
         skips_used.setAlignment(NSTextAlignment::Right);
         skips_used.setFrame(rect(COL - P - CW - 40.0, 137.0, CW + 40.0, 18.0));
         c.addSubview(&skips_used);
+        row_label(&c, 176.0, "Spent the budget anyway?");
+        button(
+            "Reset Today's Skips",
+            sel!(resetSkips:),
+            &c,
+            control_frame(176.0, CW + 40.0),
+        );
         root.addSubview(&skip);
 
-        window.center();
+        // Remember the window position across launches; centre only on the
+        // very first open.
+        let frame_key = ns_string!("NSWindow Frame PawseSettings");
+        let had_saved_frame = NSUserDefaults::standardUserDefaults()
+            .stringForKey(frame_key)
+            .is_some();
+        window.setFrameAutosaveName(ns_string!("PawseSettings"));
+        if !had_saved_frame {
+            window.center();
+        }
         SettingsUi {
             window,
             next_label,
@@ -468,6 +626,8 @@ impl Delegate {
             call_pause,
             call_exit,
             login,
+            natural,
+            stats,
         }
     }
 }
@@ -488,5 +648,6 @@ pub fn format_time(secs: u64) -> String {
     f.setDoesRelativeDateFormatting(true);
     f.setDateStyle(NSDateFormatterStyle::ShortStyle);
     f.setTimeStyle(NSDateFormatterStyle::ShortStyle);
-    f.stringFromDate(&NSDate::dateWithTimeIntervalSince1970(secs as f64)).to_string()
+    f.stringFromDate(&NSDate::dateWithTimeIntervalSince1970(secs as f64))
+        .to_string()
 }

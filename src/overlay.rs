@@ -2,7 +2,10 @@ use std::path::PathBuf;
 use std::time::SystemTime;
 
 use objc2::rc::Retained;
-use objc2::{define_class, msg_send, sel, AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly};
+use objc2::runtime::AnyObject;
+use objc2::{
+    AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
+};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSApplicationPresentationOptions,
     NSAutoresizingMaskOptions, NSBackingStoreType, NSButton, NSColor, NSFont, NSFontWeightBold,
@@ -12,13 +15,12 @@ use objc2_app_kit::{
     NSWindowStyleMask,
 };
 use objc2_av_foundation::{
-    AVLayerVideoGravityResizeAspectFill, AVPlayerItem, AVPlayerLayer, AVPlayerLooper,
-    AVQueuePlayer,
+    AVLayerVideoGravityResizeAspectFill, AVPlayerItem, AVPlayerLayer, AVPlayerLooper, AVQueuePlayer,
 };
-use objc2_foundation::{ns_string, NSPoint, NSRect, NSString, NSURL};
+use objc2_foundation::{NSPoint, NSRect, NSString, NSURL, ns_string};
 
 use crate::ui::{label, rect, set_layer_image};
-use crate::{media, watchdog, Delegate, Phase};
+use crate::{Delegate, Phase, media, watchdog};
 
 const SLIDE_EVERY: u64 = 30;
 
@@ -54,6 +56,17 @@ define_class!(
         fn can_become_main(&self) -> bool {
             true
         }
+
+        // Esc: end a preview, or skip a real break subject to the same
+        // delay and daily budget as the on-screen Skip button.
+        #[unsafe(method(cancelOperation:))]
+        fn cancel_operation(&self, _sender: Option<&AnyObject>) {
+            let app = NSApplication::sharedApplication(self.mtm());
+            let delegate: Option<Retained<AnyObject>> = unsafe { msg_send![&app, delegate] };
+            if let Some(delegate) = delegate {
+                let _: () = unsafe { msg_send![&*delegate, skipBreak: self] };
+            }
+        }
     }
 );
 
@@ -63,7 +76,12 @@ impl Delegate {
             return;
         }
         let mtm = self.mtm();
-        let settings = self.ivars().settings.borrow().as_ref().map(|ui| ui.window.clone());
+        let settings = self
+            .ivars()
+            .settings
+            .borrow()
+            .as_ref()
+            .map(|ui| ui.window.clone());
         if let Some(window) = settings.filter(|w| w.isVisible()) {
             window.close();
         }
@@ -71,7 +89,10 @@ impl Delegate {
         let ends = now + self.break_len();
         let (message, mut files) = {
             let cfg = self.ivars().config.borrow();
-            (cfg.message.clone(), media::resolve(cfg.background.as_deref()))
+            (
+                cfg.message.clone(),
+                media::resolve(cfg.background.as_deref()),
+            )
         };
         media::shuffle(&mut files);
 
@@ -84,7 +105,13 @@ impl Delegate {
             .iter()
             .map(|s| self.build_screen(mtm, s.frame(), &message))
             .collect();
-        let mut overlay = Overlay { screens, player: None, files, next: 0, slide: 0 };
+        let mut overlay = Overlay {
+            screens,
+            player: None,
+            files,
+            next: 0,
+            slide: 0,
+        };
         show_next_media(mtm, &mut overlay);
         for s in &overlay.screens {
             s.window.makeKeyAndOrderFront(None);
@@ -102,7 +129,11 @@ impl Delegate {
 
         watchdog::arm(self.break_len());
         self.ivars().before_break.set(self.ivars().phase.get());
-        self.set_phase(Phase::Break { started: now, ends, preview });
+        self.set_phase(Phase::Break {
+            started: now,
+            ends,
+            preview,
+        });
         self.update_overlay(now);
     }
 
@@ -122,6 +153,9 @@ impl Delegate {
         app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
         match (phase, self.ivars().before_break.take()) {
             (Some(Phase::Break { preview: true, .. }), Some(previous)) => self.set_phase(previous),
+            // A break taken manually while breaks were paused must not
+            // silently un-pause them: go back to the pause.
+            (_, Some(Phase::Snoozed)) => self.set_phase(Phase::Snoozed),
             _ => {
                 if self.ivars().config.borrow().snooze_until != 0 {
                     self.update_config(|c| c.snooze_until = 0);
@@ -129,6 +163,37 @@ impl Delegate {
                 self.restart_work();
             }
         }
+    }
+
+    /// Rebuild the break overlay for the current set of screens. Used when a
+    /// display is plugged in, unplugged or reconfigured mid-break, so every
+    /// live screen stays covered.
+    pub(crate) fn rebuild_overlay(&self) {
+        if !matches!(self.ivars().phase.get(), Some(Phase::Break { .. })) {
+            return;
+        }
+        let mtm = self.mtm();
+        let message = self.ivars().config.borrow().message.clone();
+        let mut guard = self.ivars().overlay.borrow_mut();
+        let Some(overlay) = guard.as_mut() else {
+            return;
+        };
+        if let Some((player, _)) = overlay.player.take() {
+            unsafe { player.pause() };
+        }
+        for s in &overlay.screens {
+            s.window.orderOut(None);
+        }
+        overlay.screens = NSScreen::screens(mtm)
+            .iter()
+            .map(|s| self.build_screen(mtm, s.frame(), &message))
+            .collect();
+        show_next_media(mtm, overlay);
+        for s in &overlay.screens {
+            s.window.makeKeyAndOrderFront(None);
+        }
+        drop(guard);
+        self.update_overlay(SystemTime::now());
     }
 
     fn build_screen(&self, mtm: MainThreadMarker, frame: NSRect, message: &str) -> Screen {
@@ -157,10 +222,12 @@ impl Delegate {
         let size = frame.size;
         let root = window.contentView().unwrap();
 
-        let media = NSView::initWithFrame(NSView::alloc(mtm), rect(0.0, 0.0, size.width, size.height));
+        let media =
+            NSView::initWithFrame(NSView::alloc(mtm), rect(0.0, 0.0, size.width, size.height));
         media.setWantsLayer(true);
         media.setAutoresizingMask(
-            NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
+            NSAutoresizingMaskOptions::ViewWidthSizable
+                | NSAutoresizingMaskOptions::ViewHeightSizable,
         );
         root.addSubview(&media);
 
@@ -199,9 +266,10 @@ impl Delegate {
         card.addSubview(&hint);
 
         let countdown = NSTextField::labelWithString(ns_string!(""), mtm);
-        countdown.setFont(Some(&NSFont::monospacedDigitSystemFontOfSize_weight(64.0, unsafe {
-            NSFontWeightLight
-        })));
+        countdown.setFont(Some(&NSFont::monospacedDigitSystemFontOfSize_weight(
+            64.0,
+            unsafe { NSFontWeightLight },
+        )));
         countdown.setTextColor(Some(&white));
         countdown.setAlignment(NSTextAlignment::Center);
         countdown.setFrame(rect(0.0, 60.0, card_w, 76.0));
@@ -218,11 +286,22 @@ impl Delegate {
         skip.setHidden(true);
         card.addSubview(&skip);
 
-        Screen { window, media, countdown, skip, card_w }
+        Screen {
+            window,
+            media,
+            countdown,
+            skip,
+            card_w,
+        }
     }
 
     pub(crate) fn update_overlay(&self, now: SystemTime) {
-        let Some(Phase::Break { started, ends, preview }) = self.ivars().phase.get() else {
+        let Some(Phase::Break {
+            started,
+            ends,
+            preview,
+        }) = self.ivars().phase.get()
+        else {
             return;
         };
         let (skip_after, skips_left) = {
@@ -237,12 +316,17 @@ impl Delegate {
             match skips_left {
                 None => (elapsed >= skip_after, "Skip (emergency)".to_string()),
                 Some(0) => (false, String::new()),
-                Some(n) => (elapsed >= skip_after, format!("Skip (emergency) · {n} left today")),
+                Some(n) => (
+                    elapsed >= skip_after,
+                    format!("Skip (emergency) · {n} left today"),
+                ),
             }
         };
 
         let mut guard = self.ivars().overlay.borrow_mut();
-        let Some(overlay) = guard.as_mut() else { return };
+        let Some(overlay) = guard.as_mut() else {
+            return;
+        };
         let text = NSString::from_str(&crate::ui::mmss(left));
         let skip_title = NSString::from_str(&skip_title);
         for s in &overlay.screens {
@@ -251,7 +335,8 @@ impl Delegate {
                 s.skip.setTitle(&skip_title);
                 s.skip.sizeToFit();
                 let bw = s.skip.frame().size.width;
-                s.skip.setFrameOrigin(NSPoint::new((s.card_w - bw) / 2.0, 18.0));
+                s.skip
+                    .setFrameOrigin(NSPoint::new((s.card_w - bw) / 2.0, 18.0));
             }
             s.skip.setHidden(!show_skip);
         }
@@ -279,17 +364,21 @@ fn show_next_media(mtm: MainThreadMarker, overlay: &mut Overlay) {
         return;
     }
     let path = overlay.files[overlay.next % overlay.files.len()].clone();
-    overlay.next += 1;
     let ns_path = NSString::from_str(&path.to_string_lossy());
 
     if media::is_video(&path) {
+        overlay.next += 1;
         unsafe {
+            // One shared, muted, looping player drives every screen so the
+            // video stays in sync across displays.
             let item = AVPlayerItem::playerItemWithURL(&NSURL::fileURLWithPath(&ns_path), mtm);
             let player = AVQueuePlayer::new(mtm);
             player.setMuted(true);
             let looper = AVPlayerLooper::playerLooperWithPlayer_templateItem(&player, &item);
             for s in &overlay.screens {
-                let Some(layer) = s.media.layer() else { continue };
+                let Some(layer) = s.media.layer() else {
+                    continue;
+                };
                 let pl = AVPlayerLayer::playerLayerWithPlayer(Some(&player));
                 if let Some(g) = AVLayerVideoGravityResizeAspectFill {
                     pl.setVideoGravity(g);
@@ -300,9 +389,16 @@ fn show_next_media(mtm: MainThreadMarker, overlay: &mut Overlay) {
             player.play();
             overlay.player = Some((player, looper));
         }
-    } else if let Some(image) = NSImage::initWithContentsOfFile(NSImage::alloc(), &ns_path) {
-        for s in &overlay.screens {
-            set_layer_image(&s.media, Some(&image));
+    } else {
+        // Photos: each screen gets its own image from the shuffled deck.
+        let count = overlay.screens.len();
+        for (i, s) in overlay.screens.iter().enumerate() {
+            let path = &overlay.files[(overlay.next + i) % overlay.files.len()];
+            let ns_path = NSString::from_str(&path.to_string_lossy());
+            if let Some(image) = NSImage::initWithContentsOfFile(NSImage::alloc(), &ns_path) {
+                set_layer_image(&s.media, Some(&image));
+            }
         }
+        overlay.next += count;
     }
 }

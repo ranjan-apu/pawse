@@ -21,8 +21,13 @@ fn uptime_ms() -> u64 {
 pub fn arm(break_len: Duration) {
     let now = uptime_ms();
     HEARTBEAT_MS.store(now, Ordering::SeqCst);
-    DEADLINE_MS.store(now + break_len.as_millis() as u64 + GRACE_MS, Ordering::SeqCst);
-    THREAD.get_or_init(|| thread::spawn(run).thread().clone()).unpark();
+    DEADLINE_MS.store(
+        now + break_len.as_millis() as u64 + GRACE_MS,
+        Ordering::SeqCst,
+    );
+    THREAD
+        .get_or_init(|| thread::spawn(run).thread().clone())
+        .unpark();
 }
 
 pub fn heartbeat() {

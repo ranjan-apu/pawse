@@ -63,3 +63,33 @@ jobs:
             and choosing **Open** (macOS 12–14).
 
             Verify the download with `shasum -a 256 -c Pawse-*.dmg.sha256`.
+
+  homebrew:
+    name: Bump the Homebrew cask
+    needs: dmg
+    runs-on: ubuntu-latest
+    steps:
+      # To enable: create a classic PAT with `repo` scope on
+      # ranjan-apu/homebrew-pawse and add it as the TAP_TOKEN secret in
+      # ranjan-apu/pawse. Without the secret this job is a no-op.
+      - name: Update the tap
+        if: ${{ secrets.TAP_TOKEN != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAP_TOKEN: ${{ secrets.TAP_TOKEN }}
+        run: |
+          VER="${GITHUB_REF_NAME#v}"
+          git clone --depth 1 "https://x-access-token:${TAP_TOKEN}@github.com/ranjan-apu/homebrew-pawse" tap
+          cd tap
+          gh release download "$GITHUB_REF_NAME" -R ranjan-apu/pawse -p 'Pawse-*.dmg.sha256' -D /tmp/rel
+          SHA="$(awk '{print $1}' /tmp/rel/Pawse-*.dmg.sha256)"
+          [ -n "$SHA" ] || { echo "no checksum found"; exit 1; }
+          sed -i "s/version \".*\"/version \"$VER\"/; s/sha256 \"[a-f0-9]\{64\}\"/sha256 \"$SHA\"/" Casks/pawse.rb
+          grep -q "version \"$VER\"" Casks/pawse.rb || { echo "cask update failed"; exit 1; }
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Casks/pawse.rb
+          git commit -m "pawse $VER" && git push
+      - name: Skipped (no TAP_TOKEN secret)
+        if: ${{ secrets.TAP_TOKEN == '' }}
+        run: echo 'TAP_TOKEN is not set; add it to enable the automatic Homebrew cask bump.'

@@ -66,7 +66,9 @@ pub struct AudioProcess {
 
 impl AudioProcess {
     pub fn call_app(&self) -> Option<&'static str> {
-        let known = CALL_APPS.iter().find(|(prefix, _)| self.bundle_id.starts_with(prefix));
+        let known = CALL_APPS
+            .iter()
+            .find(|(prefix, _)| self.bundle_id.starts_with(prefix));
         match known {
             Some(&(_, name)) => Some(name),
             None if self.input && !self.bundle_id.starts_with("com.apple.") => Some("Microphone"),
@@ -76,8 +78,14 @@ impl AudioProcess {
 }
 
 pub fn active_call() -> Option<&'static str> {
-    let apps: Vec<_> = audio_processes().iter().filter_map(AudioProcess::call_app).collect();
-    apps.iter().copied().find(|&a| a != "Microphone").or(apps.first().copied())
+    let apps: Vec<_> = audio_processes()
+        .iter()
+        .filter_map(AudioProcess::call_app)
+        .collect();
+    apps.iter()
+        .copied()
+        .find(|&a| a != "Microphone")
+        .or(apps.first().copied())
 }
 
 pub fn audio_processes() -> Vec<AudioProcess> {
@@ -93,13 +101,24 @@ pub fn audio_processes() -> Vec<AudioProcess> {
 }
 
 fn address(selector: u32) -> Address {
-    Address { selector, scope: SCOPE_GLOBAL, element: 0 }
+    Address {
+        selector,
+        scope: SCOPE_GLOBAL,
+        element: 0,
+    }
 }
 
 fn read<T>(id: u32, selector: u32, data: *mut T, size: u32) -> Option<u32> {
     let mut size = size;
     let status = unsafe {
-        AudioObjectGetPropertyData(id, &address(selector), 0, ptr::null(), &mut size, data.cast())
+        AudioObjectGetPropertyData(
+            id,
+            &address(selector),
+            0,
+            ptr::null(),
+            &mut size,
+            data.cast(),
+        )
     };
     (status == 0).then_some(size)
 }
@@ -107,7 +126,13 @@ fn read<T>(id: u32, selector: u32, data: *mut T, size: u32) -> Option<u32> {
 fn process_ids() -> Vec<u32> {
     let mut size = 0;
     let status = unsafe {
-        AudioObjectGetPropertyDataSize(SYSTEM_OBJECT, &address(PROCESS_LIST), 0, ptr::null(), &mut size)
+        AudioObjectGetPropertyDataSize(
+            SYSTEM_OBJECT,
+            &address(PROCESS_LIST),
+            0,
+            ptr::null(),
+            &mut size,
+        )
     };
     if status != 0 {
         return Vec::new();

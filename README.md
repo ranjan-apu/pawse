@@ -29,14 +29,17 @@ predictable pause and gives you permission to stop.
 
 ## Features
 
-- **Full-screen break** across every display, at screensaver window level
-- **Slideshow** of photos and videos, customisable to your own photo, video, or folder
+- **Full-screen break** across every display, at screensaver window level — and it follows display changes mid-break
+- **Slideshow** of photos and videos — one photo per display, synced looping video — customisable to your own photo, video, or folder (subfolders included)
+- **Natural breaks** — if you were already away from the keyboard for a whole break, that counts as one and the interval simply restarts (toggle in Settings)
 - **Call-aware** — defers the break while Zoom, Teams, Slack, Discord, FaceTime or any app holds the mic
 - **Calls interrupt breaks** — if a call arrives while the break screen is up, Pawse steps aside so you can accept or decline it (toggle in Settings)
 - **Sleep and lock aware** — the interval restarts after a long sleep or screen lock instead of firing a stale break
-- **Emergency skip** with a daily budget and a configurable delay before the button appears
-- **Snooze** for 30 min to 4 h, or until you resume
+- **Emergency skip** with a daily budget and a configurable delay before the button appears; **Esc** does the same, with the same limits
+- **Snooze** for 30 min to 4 h, or until you resume — a manual break won't silently un-pause it
 - **Watchdog** — if the overlay ever stops responding, the app exits and restarts rather than trapping you behind the break screen
+- **Today at a glance** — breaks taken and skips used, with a reset button
+- **Check for Updates…** in the menu — a manual, one-shot look at GitHub Releases; no background polling
 - **Start at login**, offline, no account, no telemetry
 
 ## Screenshots
