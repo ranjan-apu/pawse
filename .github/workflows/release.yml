@@ -10,7 +10,7 @@ permissions:
 jobs:
   dmg:
     name: Build and publish disk image
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
         with:
@@ -68,15 +68,18 @@ jobs:
     name: Bump the Homebrew cask
     needs: dmg
     runs-on: ubuntu-latest
+    # `secrets` is not available in step-level `if`, so the token is surfaced
+    # through job-level env and the steps test the env var instead.
+    env:
+      TAP_TOKEN: ${{ secrets.TAP_TOKEN }}
     steps:
       # To enable: create a classic PAT with `repo` scope on
       # ranjan-apu/homebrew-pawse and add it as the TAP_TOKEN secret in
-      # ranjan-apu/pawse. Without the secret this job is a no-op.
+      # ranjan-apu/pawse. Without the secret these steps are a no-op.
       - name: Update the tap
-        if: ${{ secrets.TAP_TOKEN != '' }}
+        if: ${{ env.TAP_TOKEN != '' }}
         env:
           GH_TOKEN: ${{ github.token }}
-          TAP_TOKEN: ${{ secrets.TAP_TOKEN }}
         run: |
           VER="${GITHUB_REF_NAME#v}"
           git clone --depth 1 "https://x-access-token:${TAP_TOKEN}@github.com/ranjan-apu/homebrew-pawse" tap
@@ -91,5 +94,5 @@ jobs:
           git add Casks/pawse.rb
           git commit -m "pawse $VER" && git push
       - name: Skipped (no TAP_TOKEN secret)
-        if: ${{ secrets.TAP_TOKEN == '' }}
+        if: ${{ env.TAP_TOKEN == '' }}
         run: echo 'TAP_TOKEN is not set; add it to enable the automatic Homebrew cask bump.'
