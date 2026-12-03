@@ -12,7 +12,7 @@ jobs:
     name: Build and publish disk image
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           # bundle.sh uses `git rev-list --count HEAD` as the build number.
           fetch-depth: 0
