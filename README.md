@@ -37,6 +37,7 @@ predictable pause and gives you permission to stop.
 - **Sleep and lock aware** — the interval restarts after a long sleep or screen lock instead of firing a stale break
 - **Emergency skip** with a daily budget and a configurable delay before the button appears; **Esc** does the same, with the same limits
 - **Snooze** for 30 min to 4 h, or until you resume — a manual break won't silently un-pause it
+- **Keep Mac awake** — Caffeine-style: keep the display and Mac from idle sleeping for 30 min to 8 h, or until you turn it off, from the menu bar or Settings (☕ appears in the menu bar while active). Breaks still run on schedule, and the break screen itself keeps the Mac awake so the slideshow never cuts out
 - **Watchdog** — if the overlay ever stops responding, the app exits and restarts rather than trapping you behind the break screen
 - **Today at a glance** — breaks taken and skips used, with a reset button
 - **Check for Updates…** in the menu — a manual, one-shot look at GitHub Releases; no background polling

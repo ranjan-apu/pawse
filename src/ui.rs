@@ -123,3 +123,13 @@ pub fn minutes(m: u64) -> String {
 pub fn mmss(secs: u64) -> String {
     format!("{}:{:02}", secs / 60, secs % 60)
 }
+
+/// Remaining-time text for the keep-awake indicator, e.g. `4h 58m` or `59m`.
+pub fn duration_left(secs: u64) -> String {
+    let mins = secs.div_ceil(60).max(1);
+    if mins >= 60 {
+        format!("{}h {:02}m", mins / 60, mins % 60)
+    } else {
+        format!("{mins}m")
+    }
+}

@@ -13,6 +13,8 @@ const MAX_BREAK_MIN: u64 = 120;
 const MAX_SKIP_AFTER_SECS: u64 = 3600;
 const MAX_SKIPS: i64 = 100;
 const MAX_SNOOZE_SECS: u64 = 24 * 3600;
+const MAX_AWAKE_SECS: u64 = 24 * 3600;
+const MAX_AWAKE_MIN: i64 = 24 * 60;
 const MAX_BREAKS_TODAY: u64 = 100;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -35,6 +37,12 @@ pub struct Config {
     /// (used for the day rollover, like the skip budget).
     pub breaks_today: u64,
     pub last_break: u64,
+    /// Keep-awake (Caffeine-style): 0 = off, FOREVER = until turned off,
+    /// otherwise the Unix time at which the assertion should be dropped.
+    pub awake_until: u64,
+    /// The option chosen in the menu/Settings (minutes, -1 = until turned
+    /// off), kept so the UI can show the active choice while it counts down.
+    pub awake_choice: i64,
 }
 
 impl Default for Config {
@@ -54,6 +62,8 @@ impl Default for Config {
             natural_breaks: true,
             breaks_today: 0,
             last_break: 0,
+            awake_until: 0,
+            awake_choice: 0,
         }
     }
 }
@@ -96,8 +106,29 @@ impl Config {
                 ("natural_breaks", Some(n)) => c.natural_breaks = n != 0,
                 ("breaks_today", Some(n)) => c.breaks_today = n.min(MAX_BREAKS_TODAY),
                 ("last_break", Some(n)) => c.last_break = n,
+                ("awake_until", Some(n)) => {
+                    let valid = n == FOREVER || n <= now_secs() + MAX_AWAKE_SECS;
+                    c.awake_until = if n > 0 && valid { n } else { 0 };
+                }
+                ("awake_choice", _) => {
+                    if let Ok(n) = v.parse::<i64>() {
+                        c.awake_choice = if n < 0 { -1 } else { n.min(MAX_AWAKE_MIN) };
+                    }
+                }
                 _ => {}
             }
+        }
+        let now = now_secs();
+        if c.awake_until != FOREVER && c.awake_until <= now {
+            c.awake_until = 0;
+        }
+        if c.awake_until == 0 {
+            c.awake_choice = 0;
+        } else if c.awake_until == FOREVER {
+            c.awake_choice = -1;
+        } else if c.awake_choice <= 0 {
+            // Only the deadline was set (hand-edited file): show the time left.
+            c.awake_choice = (c.awake_until - now).div_ceil(60).max(1) as i64;
         }
         c
     }
@@ -120,7 +151,7 @@ impl Config {
             "work_minutes={}\nbreak_minutes={}\nskip_after_seconds={}\nmax_skips_per_day={}\n\
              skips_used={}\nlast_skip={}\nsnooze_until={}\nbackground={}\nmessage={}\n\
              pause_in_calls={}\ncall_exits_break={}\nnatural_breaks={}\nbreaks_today={}\n\
-             last_break={}\n",
+             last_break={}\nawake_until={}\nawake_choice={}\n",
             self.work_min,
             self.break_min,
             self.skip_after_secs,
@@ -135,6 +166,8 @@ impl Config {
             self.natural_breaks as u8,
             self.breaks_today,
             self.last_break,
+            self.awake_until,
+            self.awake_choice,
         )
     }
 
@@ -365,9 +398,33 @@ mod tests {
             natural_breaks: false,
             breaks_today: 3,
             last_break: 789,
+            awake_until: FOREVER,
+            awake_choice: -1,
         };
         let parsed = Config::parse(&c.to_text());
         assert_eq!(parsed, c);
+    }
+
+    #[test]
+    fn keep_awake_state_is_validated() {
+        // An expired deadline is cleared.
+        let c = Config::parse(&format!("awake_until={}\n", now_secs() - 60));
+        assert_eq!(c.awake_until, 0);
+        assert_eq!(c.awake_choice, 0);
+        // A live deadline survives, and a missing choice is derived from it.
+        let deadline = now_secs() + 30 * 60;
+        let c = Config::parse(&format!("awake_until={deadline}\n"));
+        assert_eq!(c.awake_until, deadline);
+        assert_eq!(c.awake_choice, 30);
+        // A saved choice is preserved while the timer runs.
+        let c = Config::parse(&format!("awake_until={deadline}\nawake_choice=300\n"));
+        assert_eq!(c.awake_choice, 300);
+        // Far-future deadlines are rejected unless they are the forever sentinel.
+        let c = Config::parse(&format!("awake_until={}\n", now_secs() + 48 * 3600));
+        assert_eq!(c.awake_until, 0);
+        let c = Config::parse(&format!("awake_until={FOREVER}\nawake_choice=60\n"));
+        assert_eq!(c.awake_until, FOREVER);
+        assert_eq!(c.awake_choice, -1);
     }
 
     #[test]

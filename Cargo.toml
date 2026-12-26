@@ -1,6 +1,6 @@
 [package]
 name = "pawse"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.89"
 description = "Gentle full-screen breaks for tired eyes — a native macOS menu-bar break reminder."

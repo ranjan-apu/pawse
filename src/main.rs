@@ -1,3 +1,4 @@
+mod awake;
 mod config;
 mod idle;
 mod media;
@@ -17,9 +18,10 @@ use objc2::runtime::{AnyObject, ProtocolObject, Sel};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAlert, NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
-    NSCellImagePosition, NSEventModifierFlags, NSFontWeightSemibold, NSMenu, NSMenuItem,
-    NSModalResponseOK, NSPopUpButton, NSSegmentedControl, NSStatusBar, NSStatusItem, NSTextField,
-    NSVariableStatusItemLength, NSWindowDelegate, NSWorkspace,
+    NSCellImagePosition, NSControlStateValueOff, NSControlStateValueOn, NSEventModifierFlags,
+    NSFontWeightSemibold, NSMenu, NSMenuItem, NSModalResponseOK, NSPopUpButton, NSSegmentedControl,
+    NSStatusBar, NSStatusItem, NSTextField, NSVariableStatusItemLength, NSWindowDelegate,
+    NSWorkspace,
 };
 use objc2_foundation::{
     NSDistributedNotificationCenter, NSNotification, NSNotificationCenter, NSObject,
@@ -28,7 +30,7 @@ use objc2_foundation::{
 
 use config::{Config, FOREVER, now_secs};
 use overlay::Overlay;
-use settings::{SNOOZE_CHOICES, SettingsUi, format_time};
+use settings::{AWAKE_CHOICES, SNOOZE_CHOICES, SettingsUi, format_time};
 
 fn show_settings_name() -> &'static NSString {
     ns_string!("com.pawse.app.showSettings")
@@ -67,10 +69,15 @@ pub struct Ivars {
     mic_streak: Cell<u32>,
     update_busy: Cell<bool>,
     update_timer: RefCell<Option<Retained<NSTimer>>>,
+    /// IOKit power assertions: the user-facing keep-awake timer and the one
+    /// held while the break screen is up.
+    awake_assertion: Cell<Option<u32>>,
+    break_assertion: Cell<Option<u32>>,
     status: OnceCell<Retained<NSStatusItem>>,
     status_line: OnceCell<Retained<NSMenuItem>>,
     snooze_menu: OnceCell<Retained<NSMenuItem>>,
     resume_item: OnceCell<Retained<NSMenuItem>>,
+    awake_menu: OnceCell<Retained<NSMenuItem>>,
     timer: RefCell<Option<Retained<NSTimer>>>,
     overlay: RefCell<Option<Overlay>>,
     settings: RefCell<Option<SettingsUi>>,
@@ -129,21 +136,29 @@ define_class!(
 
         #[unsafe(method(skipBreak:))]
         fn skip_break(&self, _s: Option<&AnyObject>) {
-            if let Some(Phase::Break { started, preview: false, .. }) = self.ivars().phase.get() {
-                let (skip_after, skips_left) = {
-                    let cfg = self.ivars().config.borrow();
-                    (cfg.skip_after_secs, cfg.skips_left())
-                };
-                // Esc key presses land here too, so honour the same delay and
-                // daily budget as the on-screen Skip button.
-                let elapsed =
-                    SystemTime::now().duration_since(started).unwrap_or_default().as_secs();
-                if elapsed < skip_after || skips_left == Some(0) {
-                    return;
+            match self.ivars().phase.get() {
+                Some(Phase::Break { preview: true, .. }) => {}
+                Some(Phase::Break { started, preview: false, .. }) => {
+                    let (skip_after, skips_left) = {
+                        let cfg = self.ivars().config.borrow();
+                        (cfg.skip_after_secs, cfg.skips_left())
+                    };
+                    // Esc key presses land here too, so honour the same delay
+                    // and daily budget as the on-screen Skip button.
+                    let elapsed = SystemTime::now()
+                        .duration_since(started)
+                        .unwrap_or_default()
+                        .as_secs();
+                    if elapsed < skip_after || skips_left == Some(0) {
+                        return;
+                    }
+                    let mut cfg = self.ivars().config.borrow_mut();
+                    cfg.register_skip();
+                    cfg.save();
                 }
-                let mut cfg = self.ivars().config.borrow_mut();
-                cfg.register_skip();
-                cfg.save();
+                // Never end anything (or restart the work timer) unless a
+                // break is actually on screen.
+                _ => return,
             }
             self.end_break();
         }
@@ -151,6 +166,11 @@ define_class!(
         #[unsafe(method(snoozeMenu:))]
         fn snooze_menu(&self, item: &NSMenuItem) {
             self.snooze(item.tag() as u64);
+        }
+
+        #[unsafe(method(awakeMenu:))]
+        fn awake_menu(&self, item: &NSMenuItem) {
+            self.set_awake(item.tag() as i64);
         }
 
         #[unsafe(method(snoozeSegment:))]
@@ -191,6 +211,11 @@ define_class!(
         #[unsafe(method(skipAfterChanged:))]
         fn skip_after_changed(&self, p: &NSPopUpButton) {
             self.update_config(|c| c.skip_after_secs = p.selectedTag() as u64);
+        }
+
+        #[unsafe(method(awakeChanged:))]
+        fn awake_changed(&self, p: &NSPopUpButton) {
+            self.set_awake(p.selectedTag() as i64);
         }
 
         #[unsafe(method(backgroundChanged:))]
@@ -319,6 +344,7 @@ impl Delegate {
         if config::running_from_bundle() && (first_run || config::launch_at_login()) {
             config::set_launch_at_login(true);
         }
+        self.sync_awake_assertion();
 
         NSApplication::sharedApplication(mtm).setMainMenu(Some(&main_menu(mtm, self)));
         let item = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
@@ -411,6 +437,27 @@ impl Delegate {
         menu.addItem(&resume);
         let _ = self.ivars().resume_item.set(resume);
 
+        let awake_item = NSMenuItem::new(mtm);
+        awake_item.setTitle(ns_string!("Keep Mac Awake"));
+        let awake_sub = NSMenu::new(mtm);
+        let off = menu_item(mtm, self, "Off", sel!(awakeMenu:), "");
+        off.setTag(0);
+        awake_sub.addItem(&off);
+        awake_sub.addItem(&NSMenuItem::separatorItem(mtm));
+        for m in AWAKE_CHOICES {
+            let title = if m < 0 {
+                "Until I Turn It Off".to_string()
+            } else {
+                format!("For {}", ui::minutes(m as u64))
+            };
+            let item = menu_item(mtm, self, &title, sel!(awakeMenu:), "");
+            item.setTag(m as isize);
+            awake_sub.addItem(&item);
+        }
+        awake_item.setSubmenu(Some(&awake_sub));
+        menu.addItem(&awake_item);
+        let _ = self.ivars().awake_menu.set(awake_item);
+
         menu.addItem(&NSMenuItem::separatorItem(mtm));
         menu.addItem(&menu_item(
             mtm,
@@ -443,6 +490,72 @@ impl Delegate {
         let due =
             SystemTime::now() + Duration::from_secs(self.ivars().config.borrow().work_min * 60);
         self.set_phase(Phase::Working { due });
+    }
+
+    pub(crate) fn set_awake(&self, minutes: i64) {
+        let until = match minutes {
+            0 => 0,
+            m if m < 0 => FOREVER,
+            m => now_secs() + m as u64 * 60,
+        };
+        self.update_config(|c| {
+            c.awake_until = until;
+            c.awake_choice = minutes;
+        });
+        self.sync_awake_assertion();
+        self.update_status();
+    }
+
+    fn awake_active(&self) -> bool {
+        let until = self.ivars().config.borrow().awake_until;
+        until == FOREVER || until > now_secs()
+    }
+
+    /// Create or drop the keep-awake power assertion to match the config.
+    fn sync_awake_assertion(&self) {
+        let active = self.awake_active();
+        match (active, self.ivars().awake_assertion.get()) {
+            (true, None) => {
+                let id = awake::acquire("Pawse is keeping the Mac awake");
+                if id.is_none() {
+                    eprintln!("pawse: could not create the keep-awake power assertion");
+                }
+                self.ivars().awake_assertion.set(id);
+            }
+            (false, Some(id)) => {
+                awake::release(id);
+                self.ivars().awake_assertion.set(None);
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn acquire_break_assertion(&self) {
+        if self.ivars().break_assertion.get().is_none() {
+            self.ivars()
+                .break_assertion
+                .set(awake::acquire("Pawse break screen is showing"));
+        }
+    }
+
+    pub(crate) fn release_break_assertion(&self) {
+        if let Some(id) = self.ivars().break_assertion.take() {
+            awake::release(id);
+        }
+    }
+
+    fn awake_status(&self) -> Option<String> {
+        let until = self.ivars().config.borrow().awake_until;
+        if until == FOREVER {
+            Some("Mac awake until turned off".to_string())
+        } else if until > now_secs() {
+            Some(format!(
+                "Mac awake {} left",
+                ui::duration_left(until - now_secs())
+            ))
+        } else {
+            None
+        }
     }
 
     pub(crate) fn set_phase(&self, phase: Phase) {
@@ -483,6 +596,16 @@ impl Delegate {
             .replace(Some(now))
             .and_then(|t| now.duration_since(t).ok())
             .unwrap_or_default();
+
+        let awake_until = self.ivars().config.borrow().awake_until;
+        if awake_until != 0 && awake_until != FOREVER && now_secs() >= awake_until {
+            self.update_config(|c| {
+                c.awake_until = 0;
+                c.awake_choice = 0;
+            });
+            self.sync_awake_assertion();
+            self.update_status();
+        }
 
         match self.ivars().phase.get() {
             Some(Phase::Working { due }) => {
@@ -568,7 +691,7 @@ impl Delegate {
 
     pub(crate) fn status_line(&self) -> String {
         let now = SystemTime::now();
-        match self.ivars().phase.get() {
+        let mut line = match self.ivars().phase.get() {
             Some(Phase::Working { .. }) if self.ivars().in_call.get().is_some() => {
                 self.call_status().unwrap_or_default()
             }
@@ -586,7 +709,14 @@ impl Delegate {
             },
             Some(Phase::Break { .. }) => "On a break".to_string(),
             None => String::new(),
+        };
+        if let Some(awake) = self.awake_status() {
+            if !line.is_empty() {
+                line.push_str(" · ");
+            }
+            line.push_str(&awake);
         }
+        line
     }
 
     /// Kick off a manual update check: a background curl of the GitHub
@@ -664,7 +794,7 @@ impl Delegate {
         };
         let now = SystemTime::now();
         let phase = self.ivars().phase.get();
-        let text = match phase {
+        let mut text = match phase {
             Some(Phase::Working { .. }) if self.ivars().in_call.get().is_some() => {
                 " in call".to_string()
             }
@@ -686,6 +816,10 @@ impl Delegate {
             }
             None => String::new(),
         };
+        if self.awake_active() && !text.is_empty() {
+            // Same at-a-glance cue as the Caffeine app's coffee cup.
+            text.push_str(" ☕");
+        }
         if let Some(button) = item.button(self.mtm()) {
             button.setTitle(&NSString::from_str(&text));
         }
@@ -698,6 +832,33 @@ impl Delegate {
         }
         if let Some(i) = self.ivars().snooze_menu.get() {
             i.setHidden(snoozed);
+        }
+        if let Some(entry) = self.ivars().awake_menu.get() {
+            let until = self.ivars().config.borrow().awake_until;
+            let title = if until == FOREVER {
+                "Keep Mac Awake (On)".to_string()
+            } else if until > now_secs() {
+                format!(
+                    "Keep Mac Awake ({} left)",
+                    ui::duration_left(until - now_secs())
+                )
+            } else {
+                "Keep Mac Awake".to_string()
+            };
+            entry.setTitle(&NSString::from_str(&title));
+            let choice = self.ivars().config.borrow().awake_choice;
+            if let Some(sub) = entry.submenu() {
+                for item in sub.itemArray().iter() {
+                    if item.isSeparatorItem() {
+                        continue;
+                    }
+                    item.setState(if item.tag() as i64 == choice {
+                        NSControlStateValueOn
+                    } else {
+                        NSControlStateValueOff
+                    });
+                }
+            }
         }
     }
 }
@@ -738,6 +899,8 @@ fn main_menu(mtm: MainThreadMarker, target: &AnyObject) -> Retained<NSMenu> {
         sel!(showSettings:),
         ",",
     ));
+    app_menu.addItem(&NSMenuItem::separatorItem(mtm));
+    app_menu.addItem(&menu_item(mtm, target, "Quit Pawse", sel!(quit:), "q"));
     let edit = NSMenu::initWithTitle(NSMenu::alloc(mtm), ns_string!("Edit"));
     for (title, action, key) in [
         ("Undo", sel!(undo:), "z"),
