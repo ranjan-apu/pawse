@@ -127,6 +127,9 @@ impl Delegate {
                 | NSApplicationPresentationOptions::DisableAppleMenu,
         );
 
+        // Keep the screen (and Mac) awake for the whole break so the
+        // slideshow is never cut short by idle display sleep.
+        self.acquire_break_assertion();
         watchdog::arm(self.break_len());
         self.ivars().before_break.set(self.ivars().phase.get());
         self.set_phase(Phase::Break {
@@ -139,6 +142,7 @@ impl Delegate {
 
     pub(crate) fn end_break(&self) {
         let phase = self.ivars().phase.get();
+        self.release_break_assertion();
         watchdog::disarm();
         let app = NSApplication::sharedApplication(self.mtm());
         app.setPresentationOptions(NSApplicationPresentationOptions::Default);

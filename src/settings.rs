@@ -20,6 +20,9 @@ use crate::ui::{card, flipped, label, minutes, popup, rect, set_layer_image, sym
 use crate::{Delegate, Phase, media};
 
 pub const SNOOZE_CHOICES: [u64; 5] = [30, 60, 120, 240, 0];
+/// Keep-awake durations in minutes; `-1` means "until I turn it off"
+/// (unlike snooze, where 0 is the forever sentinel).
+pub const AWAKE_CHOICES: [i64; 7] = [30, 60, 120, 240, 300, 480, -1];
 const WORK_CHOICES: [u64; 10] = [15, 20, 25, 30, 40, 45, 50, 60, 90, 120];
 const BREAK_CHOICES: [u64; 8] = [1, 2, 3, 5, 10, 15, 20, 30];
 const SKIP_CHOICES: [i64; 6] = [0, 1, 2, 3, 5, UNLIMITED];
@@ -37,6 +40,7 @@ pub struct SettingsUi {
     next_label: Retained<NSTextField>,
     work: Retained<NSPopUpButton>,
     brk: Retained<NSPopUpButton>,
+    awake: Retained<NSPopUpButton>,
     background: Retained<NSPopUpButton>,
     bg_path: Retained<NSTextField>,
     message: Retained<NSTextField>,
@@ -160,6 +164,13 @@ impl Delegate {
         });
         select_or_add(&ui.skip_after, cfg.skip_after_secs as isize, || {
             format!("{} seconds", cfg.skip_after_secs)
+        });
+        select_or_add(&ui.awake, cfg.awake_choice as isize, || {
+            if cfg.awake_choice < 0 {
+                "Until I turn it off".into()
+            } else {
+                minutes(cfg.awake_choice as u64)
+            }
         });
         ui.background
             .selectItemWithTag(cfg.background.is_some() as isize);
@@ -451,7 +462,7 @@ impl Delegate {
                 mtm,
             )
         };
-        login.setFrame(rect(P, 54.0, COL - 2.0 * P, 22.0));
+        login.setFrame(rect(P, 46.0, COL - 2.0 * P, 22.0));
         c.addSubview(&login);
         let natural = unsafe {
             NSButton::checkboxWithTitle_target_action(
@@ -461,17 +472,33 @@ impl Delegate {
                 mtm,
             )
         };
-        natural.setFrame(rect(P, 80.0, COL - 2.0 * P, 22.0));
+        natural.setFrame(rect(P, 70.0, COL - 2.0 * P, 22.0));
+        natural.setToolTip(Some(ns_string!(
+            "Timer restarts after sleep, a screen lock or a long pause."
+        )));
         c.addSubview(&natural);
-        let hint = label(
+        row_label(&c, 98.0, "Keep Mac awake");
+        let awake_items: Vec<_> = std::iter::once(("Off".to_string(), 0isize))
+            .chain(AWAKE_CHOICES.iter().map(|&m| {
+                let t = if m < 0 {
+                    "Until I turn it off".to_string()
+                } else {
+                    minutes(m as u64)
+                };
+                (t, m as isize)
+            }))
+            .collect();
+        let awake = popup(
             mtm,
-            "Timer restarts after sleep, a screen lock or a long pause.",
-            12.0,
-            regular,
+            control_frame(98.0, CW),
+            &awake_items,
+            self,
+            sel!(awakeChanged:),
         );
-        hint.setTextColor(Some(&secondary));
-        hint.setFrame(rect(P, 112.0, COL - 2.0 * P, 16.0));
-        c.addSubview(&hint);
+        awake.setToolTip(Some(ns_string!(
+            "Keeps the display and Mac from sleeping; breaks still run as scheduled."
+        )));
+        c.addSubview(&awake);
         let version = label(
             mtm,
             concat!("Version ", env!("CARGO_PKG_VERSION")),
@@ -479,13 +506,13 @@ impl Delegate {
             regular,
         );
         version.setTextColor(Some(&secondary));
-        version.setFrame(rect(P, gen_h - 37.0, 150.0, 16.0));
+        version.setFrame(rect(P, gen_h - 27.0, 150.0, 16.0));
         c.addSubview(&version);
         button(
             "Quit Pawse",
             sel!(quit:),
             &c,
-            control_frame(gen_h - 44.0, 110.0),
+            control_frame(gen_h - 34.0, 110.0),
         );
         root.addSubview(&general);
 
@@ -614,6 +641,7 @@ impl Delegate {
             next_label,
             work,
             brk,
+            awake,
             background,
             bg_path,
             message,

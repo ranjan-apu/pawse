@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.3.0
+
+### Added
+
+- **Keep Mac awake** (Caffeine-style): keep the display and Mac from idle sleeping for 30 minutes up to 8 hours, or until you turn it off, from the menu bar or Settings. Breaks still run on schedule while it is active, and the timer survives a relaunch (for example after a watchdog restart).
+- The break screen now holds its own power assertion while it is showing, so idle display sleep never cuts the slideshow short, even without the keep-awake timer.
+- A ☕ indicator in the menu bar, a remaining-time readout in the menu and Settings, and checkmarks on the active duration.
+
+### Fixed
+
+- Skipping outside a break (for example a stray Esc right as a break ends) no longer calls `end_break()`, which could silently reset the work timer or clear a pending snooze.
+- The main app menu now has a **Quit Pawse** item, so ⌘Q works while the Settings window is focused.
+
 ## 0.2.0
 
 ### Fixed
