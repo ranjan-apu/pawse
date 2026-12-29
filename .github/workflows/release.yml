@@ -47,7 +47,7 @@ jobs:
         run: echo "name=Pawse ${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
 
       - name: Publish the release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           name: ${{ steps.meta.outputs.name }}
           files: |
